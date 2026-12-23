@@ -1,10 +1,12 @@
 import asyncio
 import ssl
+import subprocess
+from pathlib import Path
 
 import pytest
 from coway_bridge.config import Config
 from coway_bridge.mqtt_bridge import MqttBridge
-from coway_bridge.server import DeviceHub, build_ssl_context, ensure_cert
+from coway_bridge.server import DeviceHub, _is_sha1_cert, build_ssl_context, ensure_cert
 
 from coway_bridge import codec
 
@@ -73,51 +75,55 @@ async def wait_for(cond, t=3):
     raise AssertionError("timeout")
 
 
-def test_cert_subject(tmp_path):
-    from cryptography import x509
+def openssl(*args) -> str:
+    return subprocess.run(["openssl", *args], check=True, capture_output=True, text=True).stdout
 
+
+def x509_text(cert) -> str:
+    return openssl("x509", "-in", str(cert), "-noout", "-text")
+
+
+def make_cert(tmp_path, digest, *extra):
+    cert = tmp_path / f"{digest}.pem"
+    openssl(
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=x", f"-{digest}",
+        "-keyout", str(tmp_path / f"{digest}.key"), "-out", str(cert), *extra,
+    )  # fmt: skip
+    return cert
+
+
+def test_cert_subject(tmp_path):
     cert, _ = ensure_cert(tmp_path)
-    c = x509.load_pem_x509_certificate(open(cert, "rb").read())
-    assert "CN=Coway_iTrust" in c.subject.rfc4514_string()
-    assert c.signature_hash_algorithm.name == "sha1"
+    subject = openssl("x509", "-in", cert, "-noout", "-subject", "-nameopt", "RFC2253").strip()
+    assert subject.removeprefix("subject=") == (
+        "CN=Coway_iTrust,OU=SW Dev Unit,O=COWAY,L=Seoul,ST=Seoul,C=KR"
+    )
+    assert "sha1WithRSAEncryption" in x509_text(cert)
     assert ensure_cert(tmp_path)[0] == cert
 
 
-def test_cert_is_sha1_and_regenerated_if_not(tmp_path, caplog):
-    import datetime as dt
+def test_is_sha1_cert_checks_outer_signature_algorithm(tmp_path):
+    assert _is_sha1_cert(make_cert(tmp_path, "sha1"))
+    # SHA256-signed, but the sha1WithRSA OID bytes appear inside tbsCertificate
+    decoy = make_cert(tmp_path, "sha256", "-addext", "extendedKeyUsage=1.2.840.113549.1.1.5")
+    assert not _is_sha1_cert(decoy)
+    bad = tmp_path / "bad.pem"
+    for junk in (
+        b"",
+        b"\xff\xfe",
+        b"-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n",
+    ):
+        bad.write_bytes(junk)
+        assert not _is_sha1_cert(bad)
+    assert not _is_sha1_cert(tmp_path / "missing.pem")
 
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from cryptography.x509.oid import NameOID
 
-    cert, key = ensure_cert(tmp_path)
-    c = x509.load_pem_x509_certificate(open(cert, "rb").read())
-    assert c.signature_algorithm_oid._name == "sha1WithRSAEncryption"
-    assert isinstance(c.signature_hash_algorithm, hashes.SHA1)
-    # replace with a SHA256 cert -> must be regenerated
-    k = rsa.generate_private_key(65537, 2048)
-    n = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "x")])
-    now = dt.datetime.now(dt.UTC)
-    c2 = (
-        x509.CertificateBuilder()
-        .subject_name(n)
-        .issuer_name(n)
-        .public_key(k.public_key())
-        .serial_number(1)
-        .not_valid_before(now)
-        .not_valid_after(now + dt.timedelta(days=1))
-        .sign(k, hashes.SHA256())
-    )
-    open(cert, "wb").write(c2.public_bytes(serialization.Encoding.PEM))
+def test_sha256_cert_is_regenerated(tmp_path, caplog):
+    cert, _ = ensure_cert(tmp_path)
+    Path(cert).write_bytes(make_cert(tmp_path, "sha256").read_bytes())
     ensure_cert(tmp_path)
-    c3 = x509.load_pem_x509_certificate(open(cert, "rb").read())
-    assert isinstance(c3.signature_hash_algorithm, hashes.SHA1)
     assert "not SHA1" in caplog.text
-    assert c3.signature_algorithm_oid._name == "sha1WithRSAEncryption"
-    assert c3.subject.rfc4514_string() == (
-        "CN=Coway_iTrust,OU=SW Dev Unit,O=COWAY,L=Seoul,ST=Seoul,C=KR"
-    )
+    assert "sha1WithRSAEncryption" in x509_text(cert)
 
 
 async def test_session_lifecycle_logged_at_info(hub, caplog):
@@ -159,7 +165,7 @@ async def test_session_flow(hub):
     st = hub.device_state(MAC)
     assert st["online"] and st["firmware"] == "0.0.0.13"
     assert st["control"][1] == 1 and st["control"][0xE] == 1
-    assert ("online", MAC, True, None) in events and ("state", MAC) in events
+    assert ("online", MAC, True, "0.0.0.13") in events and ("state", MAC) in events
     assert ("P>A", "A1010") in frames and ("A>P", "A1000") in frames
 
     # write
@@ -285,7 +291,7 @@ async def test_stale_or_same_ip_session_replaced(hub):
     p2.send("A1000QMV0.0.0.13")
     await wait_for(lambda: hub.session(MAC) is not first and not first.online)
     second = hub.session(MAC)
-    second.last_frame -= 60  # stale
+    second.last_frame -= 91  # stale
     p3 = await _connect_from(hub.port, "127.0.0.2")  # other IP but old is stale: replace
     p3.send("A1000QMV0.0.0.13")
     await wait_for(lambda: hub.session(MAC) is not second and not second.online)
@@ -313,3 +319,116 @@ async def test_session_connect_disconnect_logged(hub, caplog):
     p.w.close()
     await wait_for(lambda: "purifier disconnected" in caplog.text)
     assert "reason=closed by peer" in caplog.text
+
+
+@pytest.mark.parametrize("bad", ["0008DC+/#001", "0008DC00000Z", "0008DC 00001"])
+async def test_malformed_mac_dropped(hub, caplog, bad):
+    seen = []
+    hub.add_online_callback(lambda *a: seen.append(a))
+    hub.add_frame_observer(lambda *a: seen.append(a))
+    p = await Purifier.connect(hub.port, bad)
+    p.send("A1000QMV0.0.0.13")
+    assert await p.recv() is None
+    assert hub.macs() == [] and hub.session(bad) is None and not seen
+    assert any(r.levelname == "WARNING" and repr(bad) in r.getMessage() for r in caplog.records)
+
+
+async def test_lowercase_mac_uppercased(hub):
+    p = await Purifier.connect(hub.port, MAC.lower())
+    p.send("A1000QMV0.0.0.13")
+    await wait_for(lambda: hub.session(MAC) is not None)
+
+
+async def test_other_ip_refused_within_live_window(hub):
+    p1 = await Purifier.connect(hub.port)
+    p1.send("A1000QMV0.0.0.13")
+    await wait_for(lambda: hub.session(MAC) is not None)
+    first = hub.session(MAC)
+    first.last_frame -= 61  # one report interval: still live
+    p2 = await _connect_from(hub.port, "127.0.0.2")
+    p2.send("A1000QMV0.0.0.13")
+    assert await p2.recv() is None
+    assert hub.session(MAC) is first
+
+
+@pytest.mark.parametrize("allowed", [["0008DC00000"], ["00 08 DC 00 00 01"], [""]])
+async def test_invalid_allowed_macs_fail_closed(tmp_path, caplog, allowed):
+    cert, key = ensure_cert(tmp_path)
+    h = DeviceHub(Config(allowed_macs=allowed).allowed_macs)
+    assert any(
+        r.levelname == "ERROR" and repr(allowed[0]) in r.getMessage() for r in caplog.records
+    )
+    await h.start("127.0.0.1", 0, build_ssl_context(cert, key))
+    try:
+        p = await Purifier.connect(h.port)
+        p.send("A1000QMV0.0.0.13")
+        assert await p.recv() is None
+        assert h.macs() == []
+    finally:
+        await h.stop()
+
+
+def _record_online(hub):
+    events = []
+    hub.add_online_callback(lambda mac, on, fw: events.append((on, fw)))
+    return events
+
+
+async def test_first_hello_fires_online_once_with_firmware(hub):
+    events = _record_online(hub)
+    order = []
+    hub.add_online_callback(lambda *a: order.append("online"))
+    hub.add_frame_observer(lambda mac, d, raw, dec: order.append(d))
+    p = await Purifier.connect(hub.port)
+    p.send("A1000QMV0.0.0.13")
+    p.send("A1000QMV0.0.0.13")  # unchanged repeat: no re-fire
+    p.send(SEN)
+    await wait_for(lambda: hub.device_state(MAC)["sensor"])
+    assert events == [(True, "0.0.0.13")]
+    assert order[0] == "online"
+    p.send("A1000QMV0.0.0.14")  # changed: re-fire
+    await wait_for(lambda: len(events) == 2)
+    assert events[-1] == (True, "0.0.0.14")
+
+
+async def test_firmware_after_other_first_frame(hub):
+    events = _record_online(hub)
+    p = await Purifier.connect(hub.port)
+    p.send(SEN)
+    p.send("A1000QMV0.0.0.13")
+    await wait_for(lambda: len(events) == 2)
+    assert events == [(True, None), (True, "0.0.0.13")]
+
+
+@pytest.mark.parametrize("fw", ["0.0.0.13", "0.0.0.14"])
+async def test_replacement_session_renotifies_once(hub, fw):
+    events = _record_online(hub)
+    a = await Purifier.connect(hub.port)
+    a.send("A1000QMV0.0.0.13")
+    await wait_for(lambda: events)
+    b = await Purifier.connect(hub.port)
+    b.send(f"A1000QMV{fw}")
+    b.send(SEN)
+    await wait_for(lambda: hub.device_state(MAC)["sensor"])
+    assert events == [(True, "0.0.0.13"), (True, fw)]
+
+
+async def test_frame_burst_yields_to_event_loop(hub):
+    ticks, per_tick = 0, {}
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            ticks += 1
+            await asyncio.sleep(0)
+
+    hub.add_state_callback(lambda m, s: per_tick.__setitem__(ticks, per_tick.get(ticks, 0) + 1))
+    t = asyncio.create_task(ticker())
+    try:
+        p = await Purifier.connect(hub.port)
+        frame = codec.make_frame(HDR, MAC, SEN)
+        p.w.write(frame * 1000)
+        await wait_for(lambda: sum(per_tick.values()) == 1000)
+    finally:
+        t.cancel()
+    assert max(per_tick.values()) <= 4096 // len(frame) + 1  # at most one read chunk per tick

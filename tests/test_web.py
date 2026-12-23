@@ -328,3 +328,51 @@ def test_frame_summaries():
     from coway_bridge.web import summarize as sm
 
     assert sm(None)[3] == "Unreadable message"
+
+
+async def test_online_follows_hub(env):
+    hub, web, c = env
+    p = await connect(hub, web)
+    hub._dev(MAC)["last_seen"] -= 120  # quiet, but the hub has not timed it out
+    assert web.device(MAC)["online"] is True
+    p.w.close()
+
+
+async def test_no_clients_builds_no_payloads(env, monkeypatch):
+    hub, web, c = env
+
+    def boom(*a):
+        raise AssertionError("payload built with no clients")
+
+    monkeypatch.setattr(web, "device", boom)
+    monkeypatch.setattr(web, "connections", boom)
+    monkeypatch.setattr("coway_bridge.web.json.dumps", boom)
+    p = await connect(hub, web)
+    web.push_connections()
+    web._on_upstream(MAC, {})
+    p.w.close()
+    await wait_for(lambda: not hub.device_state(MAC)["online"])
+    monkeypatch.undo()
+    d = web.device(MAC)  # still cached for the offline purifier
+    assert d["serial"] == "00000TST0000000001" and d["peer_ip"] == "127.0.0.1"
+    assert d["connected_since"] is None and d["registers"] and web.frames
+
+
+async def test_ws_failed_first_send_drops_client(env, monkeypatch):
+    hub, web, c = env
+
+    async def fail(self, data, compress=None):
+        raise ConnectionResetError
+
+    monkeypatch.setattr("aiohttp.web.WebSocketResponse.send_str", fail)
+    ws = await c.ws_connect("/api/ws")
+    await asyncio.wait_for(ws.receive(), 3)  # server closes
+    await wait_for(lambda: not web._clients)
+
+
+async def test_version_reported(env):
+    from coway_bridge import __version__
+
+    hub, web, c = env
+    s = await (await c.get("/api/state")).json()
+    assert s["bridge"]["version"] == __version__

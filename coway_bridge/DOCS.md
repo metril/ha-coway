@@ -10,7 +10,7 @@ Local control for the Coway Airmega 400S (AP-2015E). The purifier normally talks
 ## MQTT broker
 If `mqtt_host` is empty, the app asks the HA Supervisor for the broker of an installed MQTT app (host, port, credentials, TLS) and logs where it connected. All `mqtt_*` options are optional (shown under "Show unused optional configuration options"); any you set still takes precedence over the discovered values.
 
-If no broker is provided, the app logs an error and keeps running without MQTT (purifier server and web UI still work). Set it manually:
+If no broker is provided, the app logs an error and keeps running without MQTT (purifier server and web UI still work). Under Home Assistant it keeps looking for the broker (every 30 s at first, then up to every 5 minutes), so starting the MQTT app later is enough. Otherwise set it manually:
 - Local EMQX app: `mqtt_host` = the EMQX app hostname (or `homeassistant`), `mqtt_port` 1883, `mqtt_tls` false, plus username/password.
 - External broker: `mqtt_host` `ha.example.com`, `mqtt_port` 8883, `mqtt_tls` true.
 
@@ -20,14 +20,19 @@ If no broker is provided, the app logs an error and keeps running without MQTT (
 | `mqtt_host` / `mqtt_port` | empty / 1883 (8883 with TLS) | Empty = auto-discover from HA; set to override |
 | `mqtt_username` / `mqtt_password` | empty | Broker credentials |
 | `mqtt_tls` | false (or discovered) | TLS to broker |
-| `mqtt_base_topic` | `coway_bridge` | Topic prefix for state/commands (change only if it clashes) |
-| `allowed_macs` | `[]` | Only these purifier MACs are accepted; empty accepts any. Use `0008DC000001` or `00:08:DC:00:00:01` form |
+| `mqtt_base_topic` | `coway_bridge` | Topic prefix for state/commands (change only if it clashes). May contain `/`; a leading or trailing `/` is ignored |
+| `allowed_macs` | `[]` | Only these purifier MACs are accepted; empty accepts any. See Allowed purifiers |
 | `cloud_relay` | false | Also connect upstream to the Coway cloud (see below) |
 | `cloud_host` | `iocgwo.coway.co.kr:9090` | Upstream `host:port`, resolved at each connect |
 | `log_frames_to_file` | false | Rotated `frames.log` in the app data dir (hex frames) |
 | `log_level` | info | |
 
 The debug UI is served on ingress port 8099 (not exposed on the host; under HAOS only the Supervisor ingress proxy may reach it). The purifier port is always 9090 inside the container; to use another host port, change it in the app's Network UI.
+
+## Allowed purifiers
+Write each `allowed_macs` entry as `0008DC000001`, `00:08:DC:00:00:01`, `00-08-DC-00-00-01` or `0008.dc00.0001`, upper or lower case. Spaces at the start or end are trimmed. Anything else, including spaces inside the address, is refused by Home Assistant when you save, and logged as an error at startup if it gets through. An invalid entry never opens access to other devices.
+
+Messages with a malformed MAC address are always refused. While your purifier is reporting, another device claiming the same MAC is turned away for 90 s after the last report. A reconnect from the same IP is accepted at once; if the purifier's IP changes, it may have to wait up to 90 s. MAC addresses can be faked, so also limit port 9090 to the purifier in your firewall.
 
 ## MQTT topics
 With the default `mqtt_base_topic` (`<mac>` is the lowercase purifier MAC):
@@ -38,6 +43,8 @@ With the default `mqtt_base_topic` (`<mac>` is the lowercase purifier MAC):
 | `coway_bridge/<mac>/online` | Purifier availability |
 | `coway_bridge/<mac>/state` | JSON state |
 | `coway_bridge/<mac>/<entity>/set` | Commands (`power`, `percentage`, `preset`, `light`, `sensitivity`, `timer`) |
+
+A purifier that is not connected when the app starts is published as `offline`, so an old `online` left over from a crash or power cut does not linger. Retained command messages are ignored: publish commands without the retain flag.
 
 `select.*_timer` ("Bedtime timer") is available only while the purifier is on and in Bedtime mode; commands sent in another mode are ignored (logged as a warning; the web API answers 409). `select.*_sensitivity` ("Smart sensitivity") can be set in any mode and affects how Smart mode reacts to dust. Register 000A: 1 = sensitive (High), 2 = moderate (Medium), 3 = insensitive (Low).
 

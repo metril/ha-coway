@@ -44,7 +44,7 @@ Desktop ≥900px (2-col grid, 16px gap, hero spans left col, tiles right col 2×
 Mobile <900px: single column; order hero → AQ+Light (2-col tiles, still side by side ≥360px) → filters (2-col). Hero controls full width; chips wrap.
 
 ### Hero card
-- Header: name `Airmega 400S` (title), status pill: Online (ok dot) / Offline (muted grey dot + text "Offline"). Subline (muted): `Last seen 3s ago · FW x` (relative time ticks every 1s; switch to `hh:mm` after 1h).
+- Header: name `Airmega 400S` (title), status pill: Online (ok dot) / Offline (muted grey dot + text "Offline"). Online follows the bridge's own state (offline after 150 s of silence). Subline (muted): `Last seen 3s ago · FW x` (relative time ticks every 1s; switch to `hh:mm` after 1h).
 - Power button: 96px circle centered, `aria-pressed`, label below ("On"/"Off"). On: bg --primary, icon --on-primary, outer ring 6px --primary-soft. Off: bg --card-2, icon --muted. Hover: brightness 1.05; active: scale .96; focus: 3px ring --primary offset 3px.
 - Rows (label column 96px desktop / label above control on mobile <480px):
   - Mode: segmented control (`role=radiogroup`, each `role=radio`), 40px tall, container --card-2 radius --r-ctl, selected segment --card with --e1 and --primary text. Values Smart/Bedtime/Manual.
@@ -58,7 +58,7 @@ Mobile <900px: single column; order hero → AQ+Light (2-col tiles, still side b
 ### Optimistic commands (all hero controls)
 1. On interaction: apply new value to UI immediately; mark control `aria-busy=true`, show 16px spinner in that row's label; other controls stay usable, but a second click on the *same* control cancels nothing — queue it (latest wins).
 2. POST; on `ok:true`: clear pending; result line `✓ <Label> set to <value> · acked hh:mm:ss` (--ok).
-3. On failure/timeout: revert to last confirmed value, shake row 1×(200ms, translateX ±4px; skipped with reduced motion), result line `✕ <Label> failed: <error>. Reverted.` (--crit) + "Retry" text button.
+3. On failure/timeout: revert to last confirmed value, shake row 1×(200ms, translateX ±4px; skipped with reduced motion), result line `✕ <Label> failed: <error>. Reverted.` (--crit) + "Retry" text button (re-sends to the purifier the command was for, even if another is now selected).
 4. Incoming WS `reg` updates for a control with a pending command are ignored until it resolves; afterwards the latest reg value wins.
 Result line: one line under hero, `role=status aria-live=polite`, fades after 6s (success only; errors persist until next action).
 

@@ -1,8 +1,7 @@
 name: CI
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_call:
 
 jobs:
   lint:
@@ -22,9 +21,9 @@ jobs:
       matrix:
         include:
           - name: unit
-            files: tests/test_codec.py tests/test_config.py tests/test_mqtt_map.py tests/test_setup_cli.py
+            files: tests/test_aqi.py tests/test_codec.py tests/test_config.py tests/test_mqtt_discovery.py tests/test_mqtt_map.py tests/test_protocol.py tests/test_release.py tests/test_setup_cli.py
           - name: network
-            files: tests/test_server.py tests/test_relay.py tests/test_web.py tests/test_app.py
+            files: tests/test_server.py tests/test_relay.py tests/test_web.py tests/test_app.py tests/test_shutdown.py
     name: shard (${{ matrix.name }})
     steps:
       - uses: actions/checkout@v4

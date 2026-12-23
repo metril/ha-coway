@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "coway-bridge"
-version = "0.2.9"
+version = "0.2.10"
 description = "Local control bridge for Coway Airmega 400S (AP-2015E) to MQTT / Home Assistant"
 requires-python = ">=3.12"
-dependencies = ["aiohttp>=3.9", "aiomqtt>=2.0", "cryptography>=41"]
+dependencies = ["aiohttp>=3.9", "aiomqtt>=2.0"]
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-xdist", "pytest-asyncio", "ruff"]
+dev = ["pytest", "pytest-xdist", "pytest-asyncio", "ruff", "cryptography>=41"]
 
 [project.scripts]
 coway-setup = "coway_bridge.setup_cli:main"

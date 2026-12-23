@@ -424,3 +424,142 @@ def test_ha_labels_round_trip():
         f"homeassistant/select/airmega_400s_{MAC.lower()}/timer/config"
     ]
     assert t["options"] == ["Off", "1 hour", "2 hours", "4 hours", "8 hours"]
+
+
+async def _session(b, fake, messages=()):
+    """Run one bridge session, feeding it messages, then stop; returns the fake client."""
+
+    async def msgs(self):
+        for msg in messages:
+            yield msg
+        await asyncio.Event().wait()
+
+    fake._msgs = msgs
+    task = asyncio.create_task(b.run())
+    await asyncio.sleep(0.1)
+    b.request_stop()
+    await asyncio.wait_for(task, 3)
+    return fake.instances[-1]
+
+
+@pytest.fixture
+def feed_mqtt(fake_mqtt, monkeypatch):
+    monkeypatch.setattr(fake_mqtt, "_msgs", fake_mqtt._msgs)  # restored after the test
+    return fake_mqtt
+
+
+def _msg(topic, payload, retain=False):
+    attrs = {"topic": topic, "payload": payload.encode(), "retain": retain}
+    return type("Msg", (), attrs)()
+
+
+def _writes(b):
+    """Record hub writes instead of sending them."""
+    writes: list = []
+
+    async def write(mac, w):
+        writes.append(w)
+
+    b.hub.write = write
+    return writes
+
+
+async def test_absent_known_device_offlined_before_status_online(fake_mqtt, tmp_path):
+    cfg = Config(mqtt_host="x", data_dir=str(tmp_path))
+    hub = DeviceHub()
+    hub._dev(MAC)["online"] = True
+    await _session(m.MqttBridge(hub, cfg), fake_mqtt)
+    assert json.loads((tmp_path / "devices.json").read_text()) == {"devices": {MAC: {}}}
+    # restart with no purifier connected
+    pub = (await _session(m.MqttBridge(DeviceHub(), cfg), fake_mqtt)).published
+    assert pub[:2] == [
+        (f"coway_bridge/{MAC.lower()}/online", "offline", True),
+        ("coway_bridge/status", "online", True),
+    ]
+
+
+async def test_known_online_device_not_offlined(fake_mqtt, tmp_path):
+    (tmp_path / "devices.json").write_text(json.dumps({"devices": {MAC: {}}}))
+    b = _bridge()
+    b = m.MqttBridge(b.hub, Config(mqtt_host="x", data_dir=str(tmp_path)))
+    pub = (await _session(b, fake_mqtt)).published
+    online = (f"coway_bridge/{MAC.lower()}/online", "offline", True)
+    assert online not in pub[: pub.index(("coway_bridge/status", "online", True))]
+
+
+def test_devices_file_written_only_for_new_mac(tmp_path):
+    path = tmp_path / "devices.json"
+    path.write_text(json.dumps({"devices": {MAC: {"x": 1}, "a/+": {}, "123": {}}}))
+    b = m.MqttBridge(DeviceHub(), Config(data_dir=str(tmp_path)))
+    before = path.read_text()
+    b._on_online(MAC, True, None)
+    assert path.read_text() == before
+    b._on_online("AABBCCDDEEFF", True, None)
+    assert json.loads(path.read_text()) == {"devices": {MAC: {"x": 1}, "AABBCCDDEEFF": {}}}
+    assert [p.name for p in tmp_path.iterdir()] == ["devices.json"]
+
+
+@pytest.mark.parametrize("content", ["{nope", "[]", '{"devices": 3}', None])
+def test_bad_devices_file_warns_once(tmp_path, caplog, content):
+    if content is None:
+        data_dir = tmp_path / "missing"  # unwritable: directory does not exist
+    else:
+        data_dir = tmp_path
+        (tmp_path / "devices.json").write_text(content)
+        (tmp_path / "devices.json.tmp").mkdir()  # makes the rewrite fail too
+    b = m.MqttBridge(DeviceHub(), Config(data_dir=str(data_dir)))
+    b._on_online(MAC, True, None)
+    b._on_online("AABBCCDDEEFF", True, None)
+    warnings = [r for r in caplog.records if "devices.json" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+@pytest.mark.parametrize("payload", ["inf", "-inf", "nan", "1e400"])
+def test_non_finite_speed_ignored(payload):
+    assert m.command_to_writes("percentage", payload, DEV) is None
+
+
+async def test_retained_command_ignored(feed_mqtt):
+    b = _bridge()
+    writes = _writes(b)
+    topic = f"coway_bridge/{MAC.lower()}/power/set"
+    await _session(b, feed_mqtt, [_msg(topic, "OFF", retain=True), _msg(topic, "ON")])
+    assert writes == [{1: 1}]
+
+
+async def test_bad_message_does_not_end_session(feed_mqtt, caplog):
+    b = _bridge()
+    writes: list = []
+
+    async def write(mac, w):
+        if not writes:
+            writes.append(None)
+            raise RuntimeError("boom")
+        writes.append(w)
+
+    b.hub.write = write
+    topic = f"coway_bridge/{MAC.lower()}/power/set"
+    await _session(b, feed_mqtt, [_msg(topic, "ON"), _msg(topic, "OFF")])
+    assert writes == [None, {1: 0}]
+    assert len(feed_mqtt.instances) == 1
+    assert "boom" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "configured,base",
+    [("home/coway", "home/coway"), (" /home/coway/ ", "home/coway"), (" / ", "coway_bridge")],
+)
+async def test_base_topic_with_slashes(configured, base):
+    hub = DeviceHub()
+    hub._dev(MAC)["control"] = {1: 0}
+    b = m.MqttBridge(hub, Config(mqtt_base_topic=configured))
+    writes = _writes(b)
+    assert b.base == base
+    for topic in (
+        f"x{base}/{MAC.lower()}/power/set",
+        f"{base}/x/{MAC.lower()}/power/set",
+        f"{base}/{MAC.lower()}/power/set/x",
+        f"{base}/{MAC.lower()}/power/set",
+    ):
+        await b.handle_command(topic, "ON")
+    assert writes == [{1: 1}]

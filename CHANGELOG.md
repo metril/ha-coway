@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.10
+Bug fixes and lower memory use.
+
+- Availability: a purifier that is no longer connected is now marked offline in Home Assistant when the app starts, instead of staying available after a crash or power cut.
+- A garbled or forged message with a malformed MAC address is now refused; before, it could stop MQTT until the app was restarted.
+- Another device using your purifier's MAC can no longer take over its connection while the purifier is reporting: the guard now lasts 90 s instead of 30 s. Reconnects from the same IP are accepted at once; if the purifier gets a new IP, it may have to wait up to 90 s.
+- `allowed_macs` accepts `0008DC000001`, `00:08:DC:00:00:01`, `00-08-DC-00-00-01` or `0008.dc00.0001`, upper or lower case; spaces at the start or end are trimmed. Anything else, including spaces inside the address, is refused by Home Assistant when you save, and logged as an error at startup if it gets through. Check your entries before updating.
+- MQTT: retained commands are ignored, so an old command is no longer replayed to the purifier on every reconnect. An invalid command (such as an infinite fan speed) is logged and no longer disconnects the app from the broker.
+- MQTT: a `mqtt_base_topic` containing `/` now works; before, every command was silently ignored.
+- MQTT: if Home Assistant's MQTT broker is not ready when the app starts, the app keeps looking for it instead of staying without MQTT until restarted.
+- Cloud relay: a command the purifier never confirmed no longer disturbs how later confirmations are matched, and the app does less work while the cloud is unreachable.
+- A large burst of messages from the purifier no longer stalls the app.
+- Web UI: a purifier is shown offline at the same moment as in Home Assistant (after 150 s of silence, not 60 s), so controls no longer grey out between reports. Retry now goes to the purifier the command was meant for, even if you have selected another. The correct app version is reported.
+- Less memory used and a smaller download. The app now installs tested, fixed versions of its components.
+
 ## 0.2.9
 - The HA fan now uses the purifier's real 3 speeds (`speed_range_min` 1, `speed_range_max` 3): HA shows 33 / 67 / 100 % in 3 steps instead of a 1-100 % slider. The bridge publishes and accepts the raw speed 1-3 on the percentage topics (0 = off); `fan.set_percentage` with 33 / 66 / 100 keeps working.
 

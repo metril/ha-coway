@@ -288,16 +288,16 @@ wheels = [
 
 [[package]]
 name = "coway-bridge"
-version = "0.2.9"
+version = "0.2.10"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
     { name = "aiomqtt" },
-    { name = "cryptography" },
 ]
 
 [package.optional-dependencies]
 dev = [
+    { name = "cryptography" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-xdist" },
@@ -308,7 +308,7 @@ dev = [
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.9" },
     { name = "aiomqtt", specifier = ">=2.0" },
-    { name = "cryptography", specifier = ">=41" },
+    { name = "cryptography", marker = "extra == 'dev'", specifier = ">=41" },
     { name = "pytest", marker = "extra == 'dev'" },
     { name = "pytest-asyncio", marker = "extra == 'dev'" },
     { name = "pytest-xdist", marker = "extra == 'dev'" },

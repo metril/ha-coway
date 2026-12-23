@@ -40,7 +40,9 @@ def _finalize(cfg) -> None:
         cfg.mqtt_port = 8883 if cfg.mqtt_tls else 1883
 
 
-async def resolve_mqtt(cfg, env, supervisor_url: str = "http://supervisor") -> None:
+async def resolve_mqtt(
+    cfg, env, supervisor_url: str = "http://supervisor", failure_level: int = logging.ERROR
+) -> None:
     """Fill cfg.mqtt_* and set cfg.mqtt_source ('options'|'supervisor'|'none')."""
     if cfg.mqtt_host:
         cfg.mqtt_source = "options"
@@ -50,7 +52,7 @@ async def resolve_mqtt(cfg, env, supervisor_url: str = "http://supervisor") -> N
     data = await fetch_supervisor_mqtt(supervisor_url, token) if token else None
     if not data:
         cfg.mqtt_source, cfg.mqtt_error = "none", NO_BROKER
-        log.error(NO_BROKER)
+        log.log(failure_level, NO_BROKER)
         return
     cfg.mqtt_source = "supervisor"
     cfg.mqtt_host = str(data["host"])

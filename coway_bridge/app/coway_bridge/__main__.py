@@ -22,6 +22,7 @@ from .web import WebApp, bound_port, start_web
 log = logging.getLogger(__name__)
 
 SHUTDOWN_TIMEOUT = 5.0  # hard backstop for the whole shutdown sequence
+MQTT_RETRY = (30.0, 300.0)  # broker discovery backoff: first delay, maximum
 
 
 def _frame_logger(data_dir: str):
@@ -49,6 +50,7 @@ class App:
         listen_port: int | None = None,
         supervisor_url: str = "http://supervisor",
         env: dict | None = None,
+        mqtt_retry: tuple[float, float] = MQTT_RETRY,
     ):
         self.cfg, self.use_mqtt, self.web_host = cfg, mqtt, web_host
         self.listen_port = listen_port if listen_port is not None else cfg.listen_port
@@ -56,6 +58,7 @@ class App:
         self.relay = Relay(self.hub, cfg.cloud_host) if cfg.cloud_relay else None
         self.web = WebApp(self.hub, cfg, self.relay)  # first: registers the shared AQI sampler
         self.supervisor_url = supervisor_url
+        self.mqtt_retry = mqtt_retry
         self.env = os.environ if env is None else env
         self.bridge = None
         self._runner = None
@@ -74,10 +77,25 @@ class App:
         if self.use_mqtt:
             await resolve_mqtt(cfg, self.env, self.supervisor_url)
             if cfg.mqtt_source != "none":
-                self.bridge = MqttBridge(self.hub, cfg)
-                self.web.attach_mqtt(self.bridge)
-        if self.bridge:
-            self._mqtt_task = asyncio.create_task(self.bridge.run())
+                self._create_bridge()
+                self._mqtt_task = asyncio.create_task(self.bridge.run())
+            elif self.env.get("SUPERVISOR_TOKEN"):
+                self._mqtt_task = asyncio.create_task(self._discover_mqtt())
+
+    def _create_bridge(self) -> None:
+        self.bridge = MqttBridge(self.hub, self.cfg)
+        self.web.attach_mqtt(self.bridge)
+
+    async def _discover_mqtt(self) -> None:
+        """The Supervisor's MQTT service was not ready: retry until it is, then run the bridge."""
+        delay, max_delay = self.mqtt_retry
+        while self.cfg.mqtt_source == "none":
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, max_delay)
+            await resolve_mqtt(self.cfg, self.env, self.supervisor_url, logging.DEBUG)
+        self.cfg.mqtt_error = ""
+        self._create_bridge()
+        await self.bridge.run()
 
     async def stop(self) -> None:
         """Shut everything down, each step bounded so SIGTERM exits within a few seconds."""
@@ -89,9 +107,10 @@ class App:
                 log.warning("shutdown step timed out or failed: %r", e)
 
         if self._mqtt_task:
-            # clean shutdown: bridge publishes retained offline topics, then disconnects
-            self.bridge.request_stop()
-            await asyncio.wait({self._mqtt_task}, timeout=2)
+            if self.bridge:
+                # clean shutdown: publish retained offline topics, then disconnect
+                self.bridge.request_stop()
+                await asyncio.wait({self._mqtt_task}, timeout=2)
             if not self._mqtt_task.done():
                 self._mqtt_task.cancel()
                 await asyncio.wait({self._mqtt_task}, timeout=1)

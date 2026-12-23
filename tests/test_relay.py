@@ -207,6 +207,59 @@ async def test_ack_fifo_matches_local_commands(env):
     await wait_for(lambda: n_sm() == 2)
 
 
+async def test_unacked_local_command_expires(env):
+    hub, relay, up, dirs = env
+    assert relay.ack_ttl == 10.0
+    p = await Purifier.connect(hub.port)
+    p.send("A1000QMV0.0.0.13")
+    await _up(relay)
+    await _clear_snapshot_poll(p, relay)
+    assert await hub.write(MAC, {3: 2})  # never acked by the purifier
+    relay.ack_ttl = 0.05
+    await asyncio.sleep(0.1)
+    assert relay.pending_acks(MAC) == 0
+    relay.ack_ttl = 10.0
+    assert await hub.write(MAC, {3: 1})  # never acked either
+    await asyncio.sleep(0.6)
+    relay.ack_ttl = 0.5
+    up.writers[0].write(codec.make_frame(HDR, MAC, "A1011QG00010003000A"))  # purges on append
+    await wait_for(lambda: "C>P" in dirs)
+    assert relay.pending_acks(MAC) == 0
+    p.send("A1011SM0000")  # ack of the cloud's write must reach the cloud
+    await wait_for(lambda: any(codec.decode_frame(x).body == "A1011SM0000" for x in up.frames))
+
+
+async def test_expired_entry_not_matched(env):
+    hub, relay, up, dirs = env
+    p = await Purifier.connect(hub.port)
+    p.send("A1000QMV0.0.0.13")
+    await _up(relay)
+    await _clear_snapshot_poll(p, relay)
+    assert await hub.write(MAC, {3: 2})
+    relay.ack_ttl = 0.05
+    await asyncio.sleep(0.1)
+    p.send("A1011SM0000")  # too late to be ours: forwarded
+    await wait_for(lambda: any(codec.decode_frame(x).body == "A1011SM0000" for x in up.frames))
+
+
+async def test_outage_pushes_one_down_status_per_attempt(tmp_path):
+    cert, key = ensure_cert(tmp_path)
+    hub = DeviceHub()
+    await hub.start("127.0.0.1", 0, build_ssl_context(cert, key))
+    relay = Relay(hub, "127.0.0.1:1", backoff_base=1.1, backoff_cap=1.1)
+    seen = []
+    relay.add_status_callback(lambda m, s: seen.append(s))
+    p = await Purifier.connect(hub.port)
+    try:
+        p.send("A1000QMV0.0.0.13")
+        await wait_for(lambda: sum(s["state"] == "connecting" for s in seen) == 2)
+        assert [s["state"] for s in seen[:3]] == ["connecting", "down", "connecting"]
+        assert seen[1]["retry_in"] == 2 and seen[1]["error"]
+    finally:
+        await relay.stop()
+        await hub.stop()
+
+
 @pytest.mark.parametrize(("stable", "expect"), [(999.0, 0.4), (0.0, 0.1)])
 async def test_backoff_resets_only_after_stable(tmp_path, stable, expect):
     up = Upstream()

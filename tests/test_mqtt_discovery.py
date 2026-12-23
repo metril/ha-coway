@@ -87,7 +87,7 @@ async def test_no_service_runs_without_mqtt(tmp_path, caplog):
     try:
         assert m["source"] == "none" and m["enabled"] is False
         assert m["error"].startswith("MQTT: no broker configured.")
-        assert app.bridge is None and app._mqtt_task is None
+        assert app.bridge is None and not app._mqtt_task.done()  # keeps retrying
         assert "no broker configured" in caplog.text
     finally:
         await app.stop()

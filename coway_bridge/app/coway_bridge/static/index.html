@@ -368,26 +368,29 @@ function renderMsg() {
   el.innerHTML = m ? esc(m.text) + (m.retry ? ' <button type="button" class="link" data-act="retry">Retry</button>' : "") : "";
 }
 function command(c) {
-  const mac = S.mac;
+  const mac = c.mac || S.mac; // a retry keeps the purifier it was for
   if (!mac) return;
   c.mac = mac; c.id = S.nextCmd++;
-  for (const [k, v] of Object.entries(c.set)) { S.ov[k] = v; S.owner[k] = c.id; }
-  S.busy[c.ctrl] = true;
+  if (mac === S.mac) for (const [k, v] of Object.entries(c.set)) { S.ov[k] = v; S.owner[k] = c.id; }
+  const key = cmdKey(c);
+  S.busy[key] = true;
   S.lastCmd = c;
-  if (S.inflight[c.ctrl]) S.queued[c.ctrl] = c; // latest wins
+  if (S.inflight[key]) S.queued[key] = c; // latest wins
   else run(c);
   renderDevice();
 }
+const cmdKey = (c) => `${c.mac}:${c.ctrl}`; // pending state is per purifier and control
 async function run(c) {
-  S.inflight[c.ctrl] = true;
+  const key = cmdKey(c);
+  S.inflight[key] = true;
   let err = null, j = null;
   try { j = await post(c.mac, c.body); } catch (e) { err = e.message; }
-  delete S.inflight[c.ctrl];
-  const next = S.queued[c.ctrl];
+  delete S.inflight[key];
+  const next = S.queued[key];
   if (err) {
-    delete S.queued[c.ctrl];
+    delete S.queued[key];
     for (const k of Object.keys(c.set)) if (S.owner[k] === c.id || (next && S.owner[k] === next.id)) { delete S.ov[k]; delete S.owner[k]; }
-    delete S.busy[c.ctrl];
+    delete S.busy[key];
     setMsg({ text: `✕ ${c.what} failed: ${err}. Reverted.`, err: true, retry: c });
     renderDevice();
     const row = $(`[data-row="${c.ctrl}"]`);
@@ -395,8 +398,8 @@ async function run(c) {
     return;
   }
   for (const k of Object.keys(c.set)) if (S.owner[k] === c.id) { delete S.ov[k]; delete S.owner[k]; }
-  if (next) { delete S.queued[c.ctrl]; run(next); }
-  else delete S.busy[c.ctrl];
+  if (next) { delete S.queued[key]; run(next); }
+  else delete S.busy[key];
   setMsg({ text: `✓ ${c.msg} · acked ${j.at ? hhmmss(j.at) : hhmmss(new Date().toISOString())}` });
   renderDevice();
 }
@@ -474,12 +477,13 @@ function renderDevice() {
   const px = (n) => regRaw(d, "sensor", n);
   const pm10 = px("pm10"), lux = px("lux");
   const asOf = offline && d.last_seen ? `<div class="sub" style="font-size:12px">as of ${hhmm(d.last_seen)}</div>` : "";
-  const busy = (c) => (S.busy[c] ? ' aria-busy="true"' : "");
+  const isBusy = (c) => S.busy[`${S.mac}:${c}`];
+  const busy = (c) => (isBusy(c) ? ' aria-busy="true"' : "");
   const rb = (cls, c, key, cur, items, extra = "") => items.map(([id, label, on = cur === id]) =>
     `<button type="button" role="radio" class="${cls}" aria-checked="${on}" tabindex="${on || (cur == null && id === items[0][0]) ? 0 : -1}" data-fid="${c}-${id}" data-set="${c}" data-v="${id}" data-l="${esc(label)}"${extra}>${on && cls === "chip" ? "✓ " : ""}${esc(label)}</button>`).join("");
   const spin = v.mode === "manual" ? { 1: "2.4s", 2: "1.4s", 3: "0.8s" }[v.speed] || "1.8s" : "1.8s";
   const fanOn = v.power;
-  const row = (c, label, tip, inner) => `<div class="row${S.busy[c] ? " busy" : ""}" data-row="${c}"${busy(c)}><div class="label" title="${esc(tip)}">${label}</div>${inner}</div>`;
+  const row = (c, label, tip, inner) => `<div class="row${isBusy(c) ? " busy" : ""}" data-row="${c}"${busy(c)}><div class="label" title="${esc(tip)}">${label}</div>${inner}</div>`;
   const shown = S.subShown || { timer: v.mode === "bedtime" };
   const sub = (k, open, inner, help) => `<div class="dep${shown[k] ? " open" : ""}" data-sub="${k}"${shown[k] ? "" : " inert"}><div class="subin"><div>${inner}<div class="help">${esc(help)}</div></div></div></div>`;
   const aqiTile = `<section class="card tile" aria-label="Air quality">
@@ -561,7 +565,7 @@ function renderDiag() {
       ["MAC address", d.mac, "The purifier's Wi-Fi hardware address. Used to identify it in Home Assistant."],
       ["Serial number", d.serial || "—", "The unit's serial (also on its label). Needed for Wi-Fi setup."],
       ["Firmware", d.fw || "—", "Software version reported by the purifier."],
-      ["Last message", `<span class="rel" data-ts="${esc(d.last_seen || "")}" data-sp="1">${relSpace(d.last_seen)}</span>`, "When the purifier last sent anything. Over 60 s of silence = offline.", true],
+      ["Last message", `<span class="rel" data-ts="${esc(d.last_seen || "")}" data-sp="1">${relSpace(d.last_seen)}</span>`, "When the purifier last sent anything. Over 150 s of silence = offline.", true],
       ["Connected since", d.connected_since ? hhmmss(d.connected_since) : "—", "When the current link was opened."],
       ["Purifier address", d.peer_ip || "—", "IP address the purifier connected from."],
     ];

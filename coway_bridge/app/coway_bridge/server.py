@@ -5,7 +5,7 @@ Integration surface (for relay.py / web.py / mqtt_bridge.py)
 DeviceHub(allowed_macs=(), silence_timeout=150.0, snapshot_grace=2.0)
   await hub.start(host, port, ssl_context) / await hub.stop();  hub.port (bound port)
   hub.add_state_callback(cb(mac, state))        state = device_state() dict, after every report
-  hub.add_online_callback(cb(mac, online, fw))  connected/disconnected; re-fired with fw once known
+  hub.add_online_callback(cb(mac, online, fw))  connected/disconnected/replaced; re-fired if fw changes
   hub.add_frame_observer(cb(mac, direction, raw, decoded))
         direction "P>A" (purifier to app) or "A>P" (app to purifier); a relay may emit its own
         directions via hub.notify_frame(). decoded is a codec.Frame or None if undecodable.
@@ -36,23 +36,42 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import codec
+from .config import MAC_RE
 from .registers import CODE_CHANNEL
 
 log = logging.getLogger(__name__)
-LIVE_WINDOW = 30.0  # a session with a frame this recent is considered live
+LIVE_WINDOW = 90.0  # a session with a frame this recent is live (reports come every ~60 s)
 ACKED = ("A1000", "A1010", "A1020")  # purifier pushes (QM/RM) the cloud acks with SG
 
 
 CERT_SUBJECT = "/C=KR/ST=Seoul/L=Seoul/O=COWAY/OU=SW Dev Unit/CN=Coway_iTrust"
 
 
-def _is_sha1_cert(path: Path) -> bool:
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes
+SHA1_RSA_OID = bytes.fromhex("2a864886f70d010105")  # 1.2.840.113549.1.1.5
 
+
+def _der(buf: bytes, i: int, tag: int) -> tuple[int, int]:
+    """(content start, end) of the DER element with this tag at offset i."""
+    if buf[i] != tag:
+        raise ValueError("unexpected DER tag")
+    n, i = buf[i + 1], i + 2
+    if n & 0x80:
+        k = n & 0x7F
+        n, i = int.from_bytes(buf[i : i + k]), i + k
+    if i + n > len(buf):
+        raise ValueError("truncated DER")
+    return i, i + n
+
+
+def _is_sha1_cert(path: Path) -> bool:
+    """Is the certificate's outer signatureAlgorithm sha1WithRSAEncryption?"""
     try:
-        c = x509.load_pem_x509_certificate(path.read_bytes())
-        return isinstance(c.signature_hash_algorithm, hashes.SHA1)
+        der = ssl.PEM_cert_to_DER_cert(path.read_text().strip())
+        cert, _ = _der(der, 0, 0x30)
+        _, tbs_end = _der(der, cert, 0x30)
+        alg, _ = _der(der, tbs_end, 0x30)
+        oid, end = _der(der, alg, 0x06)
+        return der[oid:end] == SHA1_RSA_OID
     except Exception:
         return False
 
@@ -165,6 +184,9 @@ class DeviceHub:
         snapshot_grace: float = 2.0,
     ):
         self.allowed = {m.upper() for m in allowed_macs}
+        for m in allowed_macs:
+            if not MAC_RE.fullmatch(m.upper()):
+                log.error("invalid allowed_macs entry %r: expected 12 hex digits", m)
         # the purifier pushes a sensor report every ~60 s on its own: 150 s of silence is offline
         self.silence_timeout = silence_timeout
         self.snapshot_grace = snapshot_grace  # relay mode: wait this long for upstream first
@@ -279,6 +301,7 @@ class DeviceHub:
         session: Session | None = None
         snap: asyncio.Task | None = None
         buf = b""
+        replaced = False
         pn = writer.get_extra_info("peername")
         peer_ip = pn[0] if pn else "?"
         reason = "closed by peer"
@@ -328,6 +351,10 @@ class DeviceHub:
                         continue
                     if session is None:
                         mac = frame.mac.upper()
+                        if not MAC_RE.fullmatch(mac):
+                            reason = "malformed MAC"
+                            log.warning("rejecting malformed MAC %r from %s", frame.mac, peer_ip)
+                            return
                         if self.allowed and mac not in self.allowed:
                             reason = "MAC not allowed"
                             log.warning(
@@ -368,9 +395,11 @@ class DeviceHub:
                                 new_ip,
                             )
                             await old.close()
-                            await self._set_online(mac, True)  # let observers re-attach
+                            replaced = True
                         snap = asyncio.create_task(self._initial_snapshot(session))
-                    await self._on_frame(session, raw, frame)
+                    await self._on_frame(session, raw, frame, replaced)
+                    replaced = False
+                await asyncio.sleep(0)  # a buffered burst must not starve the event loop
         except (ConnectionError, OSError, ssl.SSLError) as e:
             reason = f"connection error: {e}"
             log.warning("connection error with %s: %s", peer_ip, e)
@@ -392,16 +421,21 @@ class DeviceHub:
                     await self._set_online(session.mac, False)
             self._tasks.discard(task)
 
-    async def _on_frame(self, s: Session, raw: bytes, frame: codec.Frame) -> None:
+    async def _on_frame(
+        self, s: Session, raw: bytes, frame: codec.Frame, replaced: bool = False
+    ) -> None:
         d = self._dev(s.mac)
         d["last_seen"] = s.last_frame = time.time()
-        if not d["online"]:
-            await self._set_online(s.mac, True)
-        await self.notify_frame(s.mac, "P>A", raw)
-        if frame.code == "A1000" and frame.verb == "QM":
+        hello = frame.code == "A1000" and frame.verb == "QM"
+        new_fw = hello and frame.data.lstrip("V") != d["firmware"]
+        if new_fw:
             d["firmware"] = frame.data.lstrip("V")
             log.info("purifier %s firmware %s", s.mac, d["firmware"])
+        # replaced: observers must re-attach to the new session, before they see its frame
+        if replaced or new_fw or not d["online"]:
             await self._set_online(s.mac, True)
+        await self.notify_frame(s.mac, "P>A", raw)
+        if hello:
             await self._ack(s, frame)
             return
         channel = CODE_CHANNEL.get(frame.code)

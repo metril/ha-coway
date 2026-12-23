@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
+
+MAC_RE = re.compile(r"[0-9A-F]{12}")  # use fullmatch
 
 
 @dataclass
@@ -30,11 +33,14 @@ class Config:
     listen_host: str = "0.0.0.0"
 
     def __post_init__(self) -> None:
-        self.allowed_macs = [normalize_mac(m) for m in self.allowed_macs if m]
+        # invalid entries are kept as typed: they match nothing, so the list never becomes allow-all
+        self.allowed_macs = [
+            n if MAC_RE.fullmatch(n := normalize_mac(str(m))) else str(m) for m in self.allowed_macs
+        ]
 
 
 def normalize_mac(mac: str) -> str:
-    return mac.replace(":", "").replace("-", "").upper()
+    return mac.strip().replace(":", "").replace("-", "").replace(".", "").upper()
 
 
 def _coerce(name: str, value: Any, default: Any) -> Any:

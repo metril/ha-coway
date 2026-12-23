@@ -7,8 +7,8 @@ normal (it only speaks to ack pushes and to send commands) and never drops upstr
 errors, EOF or a stalled writer do. The purifier's A1000QM hello is stored and replayed first on
 every upstream (re)connect. Locally injected A1011QG/A1012QG commands
 are tracked in a FIFO (with cloud-issued ones, in issuance order); only the acks matching a local
-command are swallowed. The session is re-resolved from the hub on every send, so a replaced
-session is picked up. Purifier frames seen before upstream is up are buffered (bounded).
+command are swallowed (entries expire after ack_ttl). The session is re-resolved from the hub on
+every send, so a replaced session is picked up. Purifier frames seen before upstream is up are buffered (bounded).
 Upstream host is resolved per connect by the system resolver; nothing is hardcoded.
 """
 
@@ -66,6 +66,7 @@ class Relay:
         stable_after: float = 60.0,
         write_timeout: float = 10.0,
         queue_max: int = 200,
+        ack_ttl: float = 10.0,
     ):
         self.hub = hub
         self.host, self.port = split_host(cloud_host)
@@ -74,12 +75,13 @@ class Relay:
         self.connect_timeout = connect_timeout
         self.stable_after = stable_after
         self.write_timeout, self.queue_max = write_timeout, queue_max
+        self.ack_ttl = ack_ttl
         self._hello: dict[str, bytes] = {}  # purifier's raw A1000QM, replayed on each connect
         self._drops: dict[str, int] = {}
         self._q: dict[str, asyncio.Queue] = {}  # bounded purifier->cloud queue (drops oldest)
         self._tasks: dict[str, asyncio.Task] = {}
         self._up: dict[str, asyncio.StreamWriter] = {}
-        self._fifo: dict[str, deque] = {}  # pending write/snapshot commands: (origin, code)
+        self._fifo: dict[str, deque] = {}  # pending commands: (origin, code, time)
         self._buf: dict[str, deque] = {}  # purifier frames received before upstream is up
         self._sess: dict[str, object] = {}
         self.delays: dict[str, float] = {}  # current reconnect delay per mac
@@ -106,7 +108,8 @@ class Relay:
         self._ack_cbs.append(cb)
 
     def pending_acks(self, mac: str) -> int:
-        return sum(1 for o, _ in self._fifo.get(mac, ()) if o == "local")
+        self._purge(mac)
+        return sum(1 for o, _, _ in self._fifo.get(mac, ()) if o == "local")
 
     async def stop(self) -> None:
         tasks = list(self._tasks.values())
@@ -140,7 +143,14 @@ class Relay:
             s.relayed = mac in self._up
         return s
 
+    def _purge(self, mac: str) -> None:
+        """Drop commands never acked, so they cannot swallow a later command's ack."""
+        fifo = self._fifo.get(mac)
+        while fifo and time.monotonic() - fifo[0][2] > self.ack_ttl:
+            fifo.popleft()
+
     def _fifo_for(self, mac: str) -> deque:
+        self._purge(mac)
         return self._fifo.setdefault(mac, deque(maxlen=100))
 
     async def _on_frame(self, mac: str, direction: str, raw: bytes, decoded) -> None:
@@ -148,7 +158,7 @@ class Relay:
             self._attach(mac)
             if decoded and decoded.verb == "QG" and decoded.code in ACK_CODES:
                 origin = "local" if direction == "A>P" else "cloud"
-                self._fifo_for(mac).append((origin, decoded.code))
+                self._fifo_for(mac).append((origin, decoded.code, time.monotonic()))
             return
         if direction != "P>A":
             return
@@ -157,7 +167,7 @@ class Relay:
             self._hello[mac] = raw
         if decoded and decoded.verb == "SM" and decoded.code in ACK_CODES:
             fifo = self._fifo_for(mac)
-            for i, (origin, code) in enumerate(fifo):
+            for i, (origin, code, _) in enumerate(fifo):
                 if code == decoded.code:
                     del fifo[i]
                     if origin == "local":  # ack for our own command: never forward to the cloud
@@ -257,14 +267,10 @@ class Relay:
                     delay = self.backoff_base  # only a stable upstream resets the backoff
             self.delays[mac] = delay
             log.warning("upstream for %s down (%s), retry in %.0fs", mac, err, delay)
-            remaining = delay
-            while remaining > 0:
-                self._set(mac, "down", retry_in=math.ceil(remaining), error=err)
-                step = min(1.0, remaining)
-                await asyncio.sleep(step)
-                remaining -= step
-                if not self._live(mac):
-                    return
+            self._set(mac, "down", retry_in=math.ceil(delay), error=err)
+            await asyncio.sleep(delay)
+            if not self._live(mac):
+                return
             delay = min(delay * 2, self.backoff_cap)
 
     async def _pump(self, mac, reader, writer) -> str | None:

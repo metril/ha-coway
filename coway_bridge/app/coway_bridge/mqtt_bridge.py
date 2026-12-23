@@ -13,7 +13,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
+import re
 import ssl
+from pathlib import Path
 
 from . import registers as R
 from .aqi import AqiTracker
@@ -23,6 +26,7 @@ log = logging.getLogger(__name__)
 BASE = "coway_bridge"  # default topic prefix
 NODE = "airmega_400s"
 PREFIX = "homeassistant"
+MAC_RE = re.compile(r"[0-9A-F]{12}")
 SPEED_MIN, SPEED_MAX = 1, 3  # HA maps this range to percent (speed_range_min/max)
 # HA-facing labels for the internal (lowercase) values used by registers.writes_for / the web UI
 PRESET_LABELS = {"smart": "Smart", "bedtime": "Bedtime", "manual": "Manual"}
@@ -88,7 +92,7 @@ def command_to_writes(entity: str, payload: str, dev: dict) -> dict[int, int] | 
     if entity == "percentage":
         try:
             speed = int(float(p))  # raw fan speed 1-3; HA converts from percent
-        except ValueError:
+        except (ValueError, OverflowError):  # OverflowError: inf, 1e400
             return None
         if speed <= 0:
             return {R.R_POWER: 0}
@@ -304,7 +308,11 @@ def _connack_refusal(e: Exception) -> str | None:
 class MqttBridge:
     def __init__(self, hub: DeviceHub, cfg, base: str | None = None, prefix: str = PREFIX):
         self.hub, self.cfg, self.prefix = hub, cfg, prefix
-        self.base = base or getattr(cfg, "mqtt_base_topic", "") or BASE
+        base = base or getattr(cfg, "mqtt_base_topic", "") or ""
+        self.base = base.strip().strip("/") or BASE
+        self._devices_path = Path(cfg.data_dir) / "devices.json"
+        self._devices_warned = False
+        self._known = self._load_known()  # mac -> per-device data, persisted
         self._q: asyncio.Queue = asyncio.Queue(maxsize=1000)
         self._stop = asyncio.Event()
         self.keepalive_interval = 300.0  # re-publish retained availability this often
@@ -318,6 +326,38 @@ class MqttBridge:
         self._status_cbs: list = []
         hub.add_state_callback(self._on_state)
         hub.add_online_callback(self._on_online)
+
+    def _warn_devices(self, what: str, e: Exception) -> None:
+        if not self._devices_warned:
+            self._devices_warned = True
+            log.warning("cannot %s %s: %r", what, self._devices_path, e)
+
+    def _load_known(self) -> dict[str, dict]:
+        try:
+            devices = json.loads(self._devices_path.read_text())["devices"]
+            return {
+                mac.upper(): data if isinstance(data, dict) else {}
+                for mac, data in devices.items()
+                if MAC_RE.fullmatch(mac.upper())
+            }
+        except FileNotFoundError:
+            pass
+        except Exception as e:  # unreadable or corrupt: start empty
+            self._warn_devices("read", e)
+        return {}
+
+    def _remember(self, mac: str) -> None:
+        """Record a MAC this bridge has published, so it can be offlined after a restart."""
+        mac = mac.upper()
+        if mac in self._known or not MAC_RE.fullmatch(mac):
+            return
+        self._known[mac] = {}
+        tmp = self._devices_path.with_name("devices.json.tmp")
+        try:
+            tmp.write_text(json.dumps({"devices": self._known}))
+            os.replace(tmp, self._devices_path)
+        except OSError as e:
+            self._warn_devices("write", e)
 
     def add_status_callback(self, cb) -> None:
         self._status_cbs.append(cb)
@@ -372,6 +412,7 @@ class MqttBridge:
             log.warning("mqtt queue full, dropping %s", topic)
 
     def _publish_discovery(self, mac: str) -> None:
+        self._remember(mac)
         msgs = discovery_messages(mac, self._firmware.get(mac), self.base, self.prefix)
         for topic, payload in msgs:
             self._put(topic, json.dumps(payload))
@@ -404,15 +445,17 @@ class MqttBridge:
             self._put(f"{self.base}/{dev_id(mac)}/online", "online" if dev["online"] else "offline")
 
     async def handle_command(self, topic: str, payload: str) -> None:
-        parts = topic.split("/")
-        if len(parts) != 4 or parts[0] != self.base or parts[3] != "set":
+        prefix = f"{self.base}/"
+        parts = topic.removeprefix(prefix).split("/")
+        if not topic.startswith(prefix) or len(parts) != 3 or parts[2] != "set":
             return
-        mac = next((m for m in self.hub.macs() if dev_id(m) == parts[1]), None)
+        did, entity, _ = parts
+        mac = next((m for m in self.hub.macs() if dev_id(m) == did), None)
         if mac is None:
             return
         dev = self.hub.device_state(mac)
         try:
-            writes = command_to_writes(parts[2], payload, dev)
+            writes = command_to_writes(entity, payload, dev)
         except R.CommandRejected as e:
             log.warning("ignoring command %s=%r: %s", topic, payload, e)
             self._put(f"{self.base}/{dev_id(mac)}/state", self._state_json(mac, dev))
@@ -484,6 +527,12 @@ class MqttBridge:
             )
             raise SubscribeRefused(topic)
 
+    async def _offline_absent(self, client) -> None:
+        """Correct stale retained "online" (crash, power cut) for our devices not here now."""
+        for mac in list(self._known):  # only our own: another bridge may share the base topic
+            if not (mac in self.hub.macs() and self.hub.device_state(mac)["online"]):
+                await self._pub(client, f"{self.base}/{dev_id(mac)}/online", "offline")
+
     async def _publish_offline(self, client) -> None:
         await self._pub(client, f"{self.base}/status", "offline")
         for mac in self.hub.macs():
@@ -501,7 +550,12 @@ class MqttBridge:
 
     async def _listen(self, client) -> None:
         async for m in client.messages:
-            await self.handle_command(str(m.topic), m.payload.decode(errors="replace"))
+            if getattr(m, "retain", False):  # replayed on every reconnect: not a new command
+                continue
+            try:
+                await self.handle_command(str(m.topic), m.payload.decode(errors="replace"))
+            except Exception:
+                log.exception("mqtt command %s failed", m.topic)
 
     async def _wait_stop(self) -> None:
         await self._stop.wait()
@@ -530,6 +584,7 @@ class MqttBridge:
                     self._logged_discovery.clear()
                     while not self._q.empty():
                         self._q.get_nowait()
+                    await self._offline_absent(client)  # before status makes them available
                     await self._pub(client, f"{self.base}/status", "online")
                     await self._subscribe(client, f"{self.base}/+/+/set")
                     delay = self.retry_delay

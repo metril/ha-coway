@@ -15,12 +15,11 @@ import re
 import time
 from collections import deque
 from datetime import UTC, datetime
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from . import codec
+from . import __version__, codec
 from . import registers as R
 from .aqi import AqiTracker, aqi_band
 from .config import normalize_mac
@@ -28,7 +27,6 @@ from .config import normalize_mac
 log = logging.getLogger(__name__)
 STATIC = Path(__file__).parent / "static"
 RING = 2000
-ONLINE_WINDOW = 60.0
 HEX4 = re.compile(r"^[0-9A-Fa-f]{4}$")
 SUPERVISOR_IP = "172.30.32.2"  # HA ingress proxy
 DIRS = ("P>A", "A>P", "C>P", "P>C")
@@ -50,10 +48,7 @@ SENSOR_NAMES = {
 
 
 def _ver() -> str:
-    try:
-        return version("coway-bridge")
-    except PackageNotFoundError:
-        return "0.1.0"
+    return __version__
 
 
 def iso(ts: float | None = None) -> str | None:
@@ -272,16 +267,20 @@ class WebApp:
             return {"state": "disabled", "since": None, "retry_in": None, "error": None}
         return self.relay.upstream_status(mac)
 
-    def device(self, mac: str) -> dict:
-        st = self.hub.device_state(mac)
-        regs = sorted(self._regs.get(mac, {}).values(), key=lambda r: (r["group"], r["reg"]))
-        ls = st["last_seen"]
-        aqi = self.aqi.aqi(mac)
+    def _remember(self, mac: str) -> None:
+        """Cache serial and peer IP, so they are still shown once the purifier is gone."""
         s = self.hub.session(mac)
         if s is not None:
             self._serials[mac] = s.serial
             if s.peer_ip:
                 self._peers[mac] = s.peer_ip
+
+    def device(self, mac: str) -> dict:
+        st = self.hub.device_state(mac)
+        regs = sorted(self._regs.get(mac, {}).values(), key=lambda r: (r["group"], r["reg"]))
+        ls = st["last_seen"]
+        aqi = self.aqi.aqi(mac)
+        self._remember(mac)
         return {
             "mac": mac,
             "serial": self._serials.get(mac),
@@ -289,7 +288,7 @@ class WebApp:
             "aqi": aqi,
             "aqi_band": aqi_band(aqi),
             "fw": st["firmware"],
-            "online": bool(st["online"]) and ls is not None and time.time() - ls < ONLINE_WINDOW,
+            "online": bool(st["online"]),
             "last_seen": iso(ls) if ls else None,
             "connected_since": iso(self._since[mac]) if mac in self._since else None,
             "upstream": self._upstream(mac),
@@ -352,7 +351,14 @@ class WebApp:
         }
 
     # --- hub hooks ---------------------------------------------------------------
+    def _push_device(self, mac: str) -> None:
+        self._remember(mac)
+        if self._clients:  # device() is not free; a new client gets a full snapshot anyway
+            self._push({"t": "device", "data": self.device(mac)})
+
     def _push(self, msg: dict) -> None:
+        if not self._clients:
+            return
         data = json.dumps(msg)
         for q in list(self._clients):
             try:
@@ -426,21 +432,22 @@ class WebApp:
                 }
                 regs[(group, reg)] = ent
                 self._push({"t": "reg", "data": {"mac": mac, **ent}})
-        self._push({"t": "device", "data": self.device(mac)})
+        self._push_device(mac)
 
     def _on_online(self, mac: str, online: bool, fw) -> None:
         if online and mac not in self._since:
             self._since[mac] = time.time()
         elif not online:
             self._since.pop(mac, None)
-        self._push({"t": "device", "data": self.device(mac)})
+        self._push_device(mac)
 
     def _on_upstream(self, mac: str, status: dict) -> None:
-        self._push({"t": "device", "data": self.device(mac)})
+        self._push_device(mac)
         self.push_connections()
 
     def push_connections(self) -> None:
-        self._push({"t": "connections", "data": self.connections(self.hub.macs())})
+        if self._clients:
+            self._push({"t": "connections", "data": self.connections(self.hub.macs())})
 
     def attach_mqtt(self, bridge) -> None:
         self.mqtt = bridge
@@ -515,7 +522,6 @@ class WebApp:
         await ws.prepare(request)
         q: asyncio.Queue = asyncio.Queue(maxsize=2000)
         self._clients.add(q)
-        await ws.send_str(json.dumps({"t": "state", "data": self.snapshot()}))
 
         async def reader() -> None:
             async for m in ws:
@@ -524,6 +530,7 @@ class WebApp:
 
         rt = asyncio.create_task(reader())
         try:
+            await ws.send_str(json.dumps({"t": "state", "data": self.snapshot()}))
             while not rt.done():
                 g = asyncio.create_task(q.get())
                 done, _ = await asyncio.wait({g, rt}, return_when=asyncio.FIRST_COMPLETED)
