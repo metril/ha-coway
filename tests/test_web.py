@@ -1,9 +1,11 @@
 import asyncio
+import logging
 
 import pytest
+from aiohttp import ClientSession
 from aiohttp.test_utils import TestClient, TestServer
 from coway_bridge.server import DeviceHub, build_ssl_context, ensure_cert
-from coway_bridge.web import WebApp
+from coway_bridge.web import WebApp, bound_port, start_web
 from test_server import CTL, HDR, MAC, SEN, Purifier, wait_for
 
 from coway_bridge import codec
@@ -146,6 +148,38 @@ async def test_ingress_guard(tmp_path, monkeypatch):
         assert (await c.get("/api/state")).status == 200
     finally:
         await c.close()
+
+
+async def test_health_follows_listener(env):
+    hub, web, c = env
+    r = await c.get("/health")
+    assert r.status == 200 and await r.text() == "ok"
+    await hub.stop()
+    r = await c.get("/health")
+    assert r.status == 503 and await r.text() == "unavailable"
+
+
+async def test_health_bypasses_ingress_guard_only(env):
+    hub, web, c = env
+    web.enforce_ingress = True
+    assert (await c.get("/health")).status == 200
+    assert (await c.get("/api/state")).status == 403
+    assert (await c.post("/health")).status == 403
+
+
+async def test_health_is_not_access_logged(tmp_path, caplog):
+    web = WebApp(DeviceHub(), enforce_ingress=False)
+    runner = await start_web(web, "127.0.0.1", 0)
+    try:
+        with caplog.at_level(logging.INFO, "aiohttp.access"):
+            async with ClientSession() as s:
+                for path in ("/health", "/api/state"):
+                    async with s.get(f"http://127.0.0.1:{bound_port(runner)}{path}") as r:
+                        await r.read()
+            await wait_for(lambda: "/api/state" in caplog.text)
+        assert "/health" not in caplog.text
+    finally:
+        await runner.cleanup()
 
 
 async def test_serial_in_state(env):

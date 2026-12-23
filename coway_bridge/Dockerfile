@@ -1,5 +1,14 @@
 FROM python:3.12-alpine
 
+# io.hass.arch and io.hass.version are set by the build (home-assistant/builder)
+LABEL \
+    io.hass.type="app" \
+    io.hass.name="Coway Bridge" \
+    io.hass.description="Local control of Coway Airmega 400S (AP-2015E) purifiers via MQTT discovery" \
+    io.hass.url="https://github.com/metril/ha-coway" \
+    org.opencontainers.image.source="https://github.com/metril/ha-coway" \
+    org.opencontainers.image.licenses="MIT"
+
 # Legacy TLS 1.0 / SECLEVEL=0 is required by the purifier firmware; it is enabled per
 # SSLContext in code, but make sure the system OpenSSL config does not forbid it.
 RUN apk add --no-cache openssl \

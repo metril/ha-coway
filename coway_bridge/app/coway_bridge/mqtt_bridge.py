@@ -1,10 +1,15 @@
 """Home Assistant MQTT discovery + state/command bridge.
 
-Mapping is done by pure functions (derive_state, command_to_writes, discovery_messages) so they
-can be tested without a broker. MqttBridge wires them to a DeviceHub and an aiomqtt client.
+Mapping is done by pure functions (derive_state, command_to_writes, device_discovery_message and
+the old-format fallback discovery_messages) so they can be tested without a broker. MqttBridge
+wires them to a DeviceHub and an aiomqtt client.
 
 Topics: <base>/status (bridge LWT), <base>/<mac>/online, <base>/<mac>/state (JSON),
         <base>/<mac>/<entity>/set (commands).
+Discovery: <prefix>/device/airmega_400s_<mac>/config (device format; .../probe tests the ACL first);
+        old <prefix>/<platform>/airmega_400s_<mac>/<entity>/config (migrated once, or the fallback);
+        homeassistant/status (Home Assistant birth: republish).
+        Retained old topics of a migrated purifier (a 0.2.x was run since) trigger the migration again.
 """
 
 from __future__ import annotations
@@ -14,10 +19,12 @@ import contextlib
 import json
 import logging
 import os
+import random
 import re
 import ssl
 from pathlib import Path
 
+from . import __version__
 from . import registers as R
 from .aqi import AqiTracker
 from .server import DeviceHub
@@ -26,6 +33,13 @@ log = logging.getLogger(__name__)
 BASE = "coway_bridge"  # default topic prefix
 NODE = "airmega_400s"
 PREFIX = "homeassistant"
+BIRTH_TOPIC = "homeassistant/status"
+ORIGIN = {
+    "name": "Coway Bridge",
+    "sw_version": __version__,
+    "support_url": "https://github.com/metril/ha-coway",
+}
+MIGRATE = json.dumps({"migrate_discovery": True})
 MAC_RE = re.compile(r"[0-9A-F]{12}")
 SPEED_MIN, SPEED_MAX = 1, 3  # HA maps this range to percent (speed_range_min/max)
 # HA-facing labels for the internal (lowercase) values used by registers.writes_for / the web UI
@@ -109,39 +123,40 @@ def command_to_writes(entity: str, payload: str, dev: dict) -> dict[int, int] | 
     return None
 
 
-def discovery_messages(
-    mac: str,
-    firmware: str | None = None,
-    base: str = BASE,
-    prefix: str = PREFIX,
-) -> list[tuple[str, dict]]:
-    """[(config_topic, payload)] for all entities of one device."""
-    did = dev_id(mac)
-    t = f"{base}/{did}"
+def _device(mac: str, firmware: str | None, serial: str | None) -> dict:
     device = {
-        "identifiers": [f"{NODE}_{did}"],
+        "identifiers": [f"{NODE}_{dev_id(mac)}"],
         "connections": [["mac", ":".join(mac[i : i + 2] for i in range(0, 12, 2)).lower()]],
         "manufacturer": "Coway",
-        "model": "AP-2015E",
+        "model": "Airmega 400S",
+        "model_id": "AP-2015E",
         "name": "Airmega 400S",
     }
     if firmware:
         device["sw_version"] = firmware
-    common = {
-        "device": device,
+    if serial:
+        device["serial_number"] = serial
+    return device
+
+
+def _shared(mac: str, base: str) -> dict:
+    """Options common to all entities (root level of the device discovery message)."""
+    t = f"{base}/{dev_id(mac)}"
+    return {
         "availability": [{"topic": f"{base}/status"}, {"topic": f"{t}/online"}],
         "availability_mode": "all",
         "state_topic": f"{t}/state",
     }
-    msgs: list[tuple[str, dict]] = []
+
+
+def _entities(mac: str, base: str) -> list[tuple[str, str, dict]]:
+    """[(platform, key, entity-specific options incl. unique_id)] for one device."""
+    did = dev_id(mac)
+    t = f"{base}/{did}"
+    entities: list[tuple[str, str, dict]] = []
 
     def add(platform: str, key: str, payload: dict) -> None:
-        payload = {
-            **common,
-            "unique_id": f"{NODE}_{did}_{key}",
-            **payload,
-        }
-        msgs.append((f"{prefix}/{platform}/{NODE}_{did}/{key}/config", payload))
+        entities.append((platform, key, {"unique_id": f"{NODE}_{did}_{key}", **payload}))
 
     add(
         "fan",
@@ -176,7 +191,7 @@ def discovery_messages(
     def bedtime_only() -> dict:
         return {
             "availability": [
-                *common["availability"],
+                *_shared(mac, base)["availability"],
                 {
                     "topic": f"{t}/state",
                     "value_template": (
@@ -199,6 +214,7 @@ def discovery_messages(
             "command_topic": f"{t}/sensitivity/set",
             "options": SENS_OPTIONS,
             "icon": "mdi:tune",
+            "entity_category": "config",
         },
     )
     add(
@@ -254,6 +270,7 @@ def discovery_messages(
             "unit_of_measurement": "%",
             "icon": "mdi:air-filter",
             "state_class": "measurement",
+            "entity_category": "diagnostic",
         },
     )
     add(
@@ -265,9 +282,48 @@ def discovery_messages(
             "unit_of_measurement": "%",
             "icon": "mdi:air-filter",
             "state_class": "measurement",
+            "entity_category": "diagnostic",
         },
     )
-    return msgs
+    return entities
+
+
+def discovery_messages(
+    mac: str,
+    firmware: str | None = None,
+    base: str = BASE,
+    prefix: str = PREFIX,
+    serial: str | None = None,
+) -> list[tuple[str, dict]]:
+    """Old format (fallback): [(config_topic, payload)] for all entities of one device."""
+    node = f"{NODE}_{dev_id(mac)}"
+    common = {"device": _device(mac, firmware, serial), **_shared(mac, base)}
+    return [
+        (f"{prefix}/{platform}/{node}/{key}/config", {**common, **payload})
+        for platform, key, payload in _entities(mac, base)
+    ]
+
+
+def device_discovery_message(
+    mac: str,
+    firmware: str | None = None,
+    base: str = BASE,
+    prefix: str = PREFIX,
+    serial: str | None = None,
+) -> tuple[str, dict]:
+    """(config_topic, payload) of HA device discovery: one message with all entities.
+
+    Component options override the root ones (the timer's availability).
+    """
+    return f"{prefix}/device/{NODE}_{dev_id(mac)}/config", {
+        "device": _device(mac, firmware, serial),
+        "origin": ORIGIN,
+        **_shared(mac, base),
+        "components": {
+            key: {"platform": platform, **payload}
+            for platform, key, payload in _entities(mac, base)
+        },
+    }
 
 
 MAX_RETRY_DELAY = 60.0
@@ -317,9 +373,15 @@ class MqttBridge:
         self._stop = asyncio.Event()
         self.keepalive_interval = 300.0  # re-publish retained availability this often
         self.retry_delay = 5.0  # initial backoff; doubles per failure up to MAX_RETRY_DELAY
+        self.birth_delay = 5.0  # max random delay before answering Home Assistant's birth
+        self._birth = asyncio.Event()
         self._pub_refused: set[str] = set()
-        self._logged_discovery: dict[str, tuple] = {}
-        self._firmware: dict[str, str | None] = {}
+        self._nak: set[str] = set()  # topics whose latest publish was refused
+        self._queued: set[str] = set()  # MACs with a discovery marker in the queue
+        self._logged_discovery: set[tuple[str, str]] = set()
+        self._acl_warned = False
+        self._migrated: set[str] = set()  # MACs a migration was started for in this session
+        self._info: dict[str, tuple[str | None, str | None]] = {}  # mac -> (firmware, serial)
         self.aqi = AqiTracker.for_hub(hub)
         self._connected = False
         self._error: str | None = None
@@ -352,6 +414,9 @@ class MqttBridge:
         if mac in self._known or not MAC_RE.fullmatch(mac):
             return
         self._known[mac] = {}
+        self._save_known()
+
+    def _save_known(self) -> None:
         tmp = self._devices_path.with_name("devices.json.tmp")
         try:
             tmp.write_text(json.dumps({"devices": self._known}))
@@ -405,41 +470,97 @@ class MqttBridge:
     def _state_json(self, mac: str, dev: dict) -> str:
         return json.dumps(derive_state(dev, self.aqi.aqi(mac)))
 
-    def _put(self, topic: str, payload: str, retain: bool = True) -> None:
+    def _put(self, topic: str | None, payload: str, retain: bool = True) -> bool:
+        """Queue a publish; topic None: discovery of the MAC in payload, built when sent."""
         try:
             self._q.put_nowait((topic, payload, retain))
+            return True
         except asyncio.QueueFull:
-            log.warning("mqtt queue full, dropping %s", topic)
+            log.warning("mqtt queue full, dropping %s", topic or f"discovery for {payload}")
+            return False
 
     def _publish_discovery(self, mac: str) -> None:
         self._remember(mac)
-        msgs = discovery_messages(mac, self._firmware.get(mac), self.base, self.prefix)
-        for topic, payload in msgs:
-            self._put(topic, json.dumps(payload))
-        key = (mac, tuple(t for t, _ in msgs))
-        if key != self._logged_discovery.get(mac):  # once per (re)connect, not per state change
-            self._logged_discovery[mac] = key
+        if mac not in self._queued and self._put(None, mac):
+            self._queued.add(mac)
+
+    def _log_discovery(self, mac: str, fmt: str, msgs: list) -> None:
+        if (mac, fmt) not in self._logged_discovery:  # once per (re)connect
+            self._logged_discovery.add((mac, fmt))
             log.info(
-                "published discovery for %s: %d configs (%s) under %s/",
+                "published discovery for %s: %s format, %d configs (%s) under %s/",
                 mac,
+                fmt,
                 len(msgs),
                 ", ".join(t.split("/")[-2] for t, _ in msgs),
                 self.prefix,
             )
 
+    def _warn_acl(self) -> None:
+        if not self._acl_warned:
+            self._acl_warned = True
+            log.warning(
+                "mqtt broker refused device discovery: allow user %r to publish %s/device/# "
+                "(broker ACL). Retrying on the next connect.",
+                self.cfg.mqtt_username or None,
+                self.prefix,
+            )
+
+    async def _send_discovery(self, client, mac: str) -> None:
+        firmware, serial = self._info.get(mac, (None, None))
+        args = (mac, firmware, self.base, self.prefix, serial)
+        topic, payload = device_discovery_message(*args)
+        old = discovery_messages(*args)
+        if self._known.get(mac, {}).get("device_discovery"):
+            if await self._pub(client, topic, json.dumps(payload)):
+                self._log_discovery(mac, "device", old)
+            else:
+                self._warn_acl()
+        elif not await self._migrate(client, mac, topic, json.dumps(payload), old):
+            self._warn_acl()
+            for t, p in old:
+                await self._pub(client, t, json.dumps(p))
+            self._log_discovery(mac, "old", old)
+
+    async def _migrate(self, client, mac: str, topic: str, payload: str, old: list) -> bool:
+        """Move one device to device discovery; False if the broker refuses that.
+
+        Safe to repeat: recorded only once every step was accepted.
+        """
+        # not the config topic: an empty payload there would delete the device from HA
+        self._migrated.add(mac)
+        probe = topic.removesuffix("config") + "probe"
+        if not await self._pub(client, probe, "", retain=False):
+            return False
+        ok = [await self._pub(client, t, MIGRATE) for t, _ in old]
+        if not await self._pub(client, topic, payload):
+            return False
+        ok += [await self._pub(client, t, "") for t, _ in old]
+        self._log_discovery(mac, "device", old)
+        if all(ok) and mac in self._known:
+            self._known[mac]["device_discovery"] = True
+            self._save_known()
+        return True
+
     def _on_state(self, mac: str, dev: dict) -> None:
         self._put(f"{self.base}/{dev_id(mac)}/state", self._state_json(mac, dev))
 
+    def _update_info(self, mac: str, firmware: str | None) -> bool:
+        """Track (firmware, serial); True if discovery needs publishing again."""
+        session = self.hub.session(mac)
+        serial = session.serial if session else self._info.get(mac, (None, None))[1]
+        old, self._info[mac] = self._info.get(mac), (firmware, serial)
+        return old != self._info[mac]
+
     def _on_online(self, mac: str, online: bool, firmware: str | None) -> None:
-        if firmware != self._firmware.get(mac) or mac not in self._firmware:
-            self._firmware[mac] = firmware
+        if self._update_info(mac, firmware):
             self._publish_discovery(mac)
         self._put(f"{self.base}/{dev_id(mac)}/online", "online" if online else "offline")
 
     def _republish_all(self) -> None:
         for mac in self.hub.macs():
             dev = self.hub.device_state(mac)
-            self._firmware.setdefault(mac, dev["firmware"])
+            self._update_info(mac, dev["firmware"])
             self._publish_discovery(mac)
             self._put(f"{self.base}/{dev_id(mac)}/state", self._state_json(mac, dev))
             self._put(f"{self.base}/{dev_id(mac)}/online", "online" if dev["online"] else "offline")
@@ -472,6 +593,9 @@ class MqttBridge:
     def _check_pub(self, topic: str, rc) -> None:
         """Log (once per topic) if the broker refused a publish (v5 PUBACK reason code >= 0x80)."""
         if rc_failed(rc):
+            self._nak.add(topic)
+            if topic.startswith(f"{self.prefix}/device/"):
+                return  # _send_discovery warns and falls back
             if topic not in self._pub_refused:
                 self._pub_refused.add(topic)
                 log.error(
@@ -506,11 +630,13 @@ class MqttBridge:
 
         pc.publish, pc.on_publish = publish, on_publish
 
-    async def _pub(self, client, topic: str, payload, retain: bool = True) -> None:
-        """QoS1 publish; refusals are logged via the PUBACK hook (or the return value)."""
+    async def _pub(self, client, topic: str, payload, retain: bool = True) -> bool:
+        """QoS1 publish; False if refused (PUBACK hook, which runs first, or return value)."""
+        self._nak.discard(topic)
         rc = await client.publish(topic, payload, qos=1, retain=retain)
         if rc is not None:
             self._check_pub(topic, rc)
+        return topic not in self._nak
 
     async def _subscribe(self, client, topic: str) -> None:
         rcs = await client.subscribe(topic, qos=1)
@@ -526,6 +652,46 @@ class MqttBridge:
                 self.cfg.mqtt_username or None,
             )
             raise SubscribeRefused(topic)
+
+    async def _subscribe_optional(self, client, topic: str) -> bool:
+        """Subscribe to something the bridge can live without; False (and a warning) if refused."""
+        rcs = await client.subscribe(topic, qos=1)
+        if any(rc_failed(rc) for rc in (rcs if isinstance(rcs, (list, tuple)) else [rcs])):
+            log.warning(
+                "mqtt subscribe to %s refused by broker: allow it for user %r (broker ACL)",
+                topic,
+                self.cfg.mqtt_username or None,
+            )
+            return False
+        return True
+
+    async def _subscribe_old_discovery(self, client) -> None:
+        """Retained old-format configs show that an older version ran after the migration."""
+        for mac in list(self._known):
+            topic = f"{self.prefix}/+/{NODE}_{dev_id(mac)}/+/config"
+            if not await self._subscribe_optional(client, topic):
+                break  # the others would be refused too
+
+    def _on_old_config(self, topic: str) -> None:
+        """A retained config on an old topic of a migrated purifier: migrate it again."""
+        for mac, data in self._known.items():
+            if not data.get("device_discovery") or mac in self._migrated:
+                continue
+            if any(topic == t for t, _ in discovery_messages(mac, prefix=self.prefix)):
+                log.info("old discovery topics found for %s: migrating again", mac)
+                del data["device_discovery"]
+                self._save_known()
+                if mac in self.hub.macs():  # else its next connect migrates
+                    self._publish_discovery(mac)
+                return
+
+    async def _answer_birth(self) -> None:
+        while True:
+            await self._birth.wait()
+            await asyncio.sleep(random.uniform(0, self.birth_delay))
+            self._birth.clear()  # births during the delay are answered by this republish
+            self._put(f"{self.base}/status", "online")
+            self._republish_all()
 
     async def _offline_absent(self, client) -> None:
         """Correct stale retained "online" (crash, power cut) for our devices not here now."""
@@ -550,10 +716,20 @@ class MqttBridge:
 
     async def _listen(self, client) -> None:
         async for m in client.messages:
-            if getattr(m, "retain", False):  # replayed on every reconnect: not a new command
+            topic = str(m.topic)
+            retained = getattr(m, "retain", False)
+            if topic.startswith(f"{self.prefix}/") and topic.endswith("/config"):
+                if retained and m.payload:  # not retained: our own publishes
+                    self._on_old_config(topic)
+                continue
+            if retained:  # replayed on every reconnect: not a new command
+                continue
+            if topic == BIRTH_TOPIC:
+                if m.payload == b"online":
+                    self._birth.set()
                 continue
             try:
-                await self.handle_command(str(m.topic), m.payload.decode(errors="replace"))
+                await self.handle_command(topic, m.payload.decode(errors="replace"))
             except Exception:
                 log.exception("mqtt command %s failed", m.topic)
 
@@ -582,11 +758,17 @@ class MqttBridge:
                     log.info("mqtt connected")
                     self.connected, self.error = True, None
                     self._logged_discovery.clear()
+                    self._acl_warned = False
+                    self._birth.clear()
+                    self._queued.clear()
                     while not self._q.empty():
                         self._q.get_nowait()
                     await self._offline_absent(client)  # before status makes them available
                     await self._pub(client, f"{self.base}/status", "online")
                     await self._subscribe(client, f"{self.base}/+/+/set")
+                    await self._subscribe_optional(client, BIRTH_TOPIC)
+                    self._migrated.clear()
+                    await self._subscribe_old_discovery(client)
                     delay = self.retry_delay
                     self._republish_all()
                     stopping = False
@@ -594,6 +776,7 @@ class MqttBridge:
                         async with asyncio.TaskGroup() as tg:
                             tg.create_task(self._publisher(client))
                             tg.create_task(self._listen(client))
+                            tg.create_task(self._answer_birth())
                             tg.create_task(self._heartbeat(client))
                             tg.create_task(self._wait_stop())
                     except* _Stop:
@@ -621,7 +804,11 @@ class MqttBridge:
     async def _publisher(self, client) -> None:
         while True:
             topic, payload, retain = await self._q.get()
-            await self._pub(client, topic, payload, retain)
+            if topic is None:
+                self._queued.discard(payload)
+                await self._send_discovery(client, payload)
+            else:
+                await self._pub(client, topic, payload, retain)
 
 
 class _Stop(Exception):

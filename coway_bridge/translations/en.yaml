@@ -1,0 +1,36 @@
+configuration:
+  mqtt_host:
+    name: MQTT host
+    description: Broker hostname or IP address. Leave empty to use the broker Home Assistant provides.
+  mqtt_port:
+    name: MQTT port
+    description: Broker port. If empty, the discovered port is used, otherwise 1883 (8883 with TLS).
+  mqtt_username:
+    name: MQTT username
+    description: Broker user. Overrides the discovered one.
+  mqtt_password:
+    name: MQTT password
+    description: Broker password. Overrides the discovered one.
+  mqtt_tls:
+    name: MQTT TLS
+    description: Connect to the broker over TLS. If unset, the discovered setting is used, otherwise off.
+  mqtt_base_topic:
+    name: MQTT base topic
+    description: Prefix for state and command topics (default coway_bridge). Change it only if it clashes.
+  allowed_macs:
+    name: Allowed purifier MACs
+    description: Only these purifiers are accepted. An empty list accepts any purifier.
+  cloud_relay:
+    name: Cloud relay
+    description: Also forward traffic to the Coway cloud so the IoCare app keeps working.
+  cloud_host:
+    name: Cloud host
+    description: Coway cloud address as host:port, used by the cloud relay.
+  log_frames_to_file:
+    name: Log frames to file
+    description: Write every protocol frame to a rotated frames.log in the app data folder.
+  log_level:
+    name: Log level
+    description: How much detail the app writes to its log.
+network:
+  9090/tcp: Purifier connection (redirect the purifier's cloud traffic here)

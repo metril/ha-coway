@@ -1,0 +1,51 @@
+#include <tunables/global>
+
+profile coway_bridge flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  # Docker's init, then /run.sh (busybox sh), then Python and the openssl CLI
+  /sbin/docker-init rix,
+  /run.sh rix,
+  /bin/busybox rix,
+  /bin/sh rix,
+  /usr/local/bin/python* rix,
+  /usr/bin/openssl rix,
+
+  # Signals: stop/kill from Docker and the Supervisor, forwarded by the init to the app
+  signal (receive) peer=unconfined,
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  signal (send, receive) peer=*coway_bridge, # installed as <repo>_coway_bridge
+
+  # Libraries, Python and the app (read only)
+  /lib/** mr,
+  /usr/lib/** mr,
+  /usr/local/lib/** mr,
+  / r,
+  /lib/ r,
+  /usr/lib/ r,
+  /usr/local/{,**} r,
+  /opt/coway/{,**} r,
+  deny /opt/coway/** w,
+  deny /usr/local/lib/** w,
+
+  # System configuration: TLS, name resolution, time zone
+  /etc/ssl/{,**} r,
+  /etc/{passwd,group,hosts,host.conf,resolv.conf,nsswitch.conf,localtime,mime.types} r,
+  /etc/ld-musl-*.path r,
+  /usr/share/zoneinfo/** r,
+  @{PROC}/@{pid}/fd/ r,
+  /dev/null rw,
+  /dev/urandom r,
+
+  # Options, certificate and frame log
+  /data/ r,
+  /data/** rwk,
+
+  # Purifier and web servers, MQTT, Supervisor API, cloud relay, DNS
+  network inet stream,
+  network inet6 stream,
+  network inet dgram,
+  network inet6 dgram,
+  unix type=stream,
+}

@@ -85,7 +85,9 @@ async def test_mqtt_discovery_retried_until_broker_appears(tmp_path, caplog, fak
         await wait_for(
             lambda: any(t.endswith("/online") for t, *_ in fake_mqtt.instances[0].published)
         )
-        assert json.loads((tmp_path / "devices.json").read_text()) == {"devices": {MAC: {}}}
+        assert json.loads((tmp_path / "devices.json").read_text()) == {
+            "devices": {MAC: {"device_discovery": True}}
+        }
         errors = [r for r in caplog.records if "no broker configured" in r.getMessage()]
         assert [r.levelname for r in errors].count("ERROR") == 1 and len(errors) > 1
     finally:

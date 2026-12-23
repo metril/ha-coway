@@ -1,19 +1,19 @@
 name: Coway Bridge
-version: "0.2.10"
+version: "0.3.0"
 slug: coway_bridge
 description: Local control of Coway Airmega 400S (AP-2015E) purifiers via MQTT discovery
 url: https://github.com/metril/ha-coway
 arch:
   - amd64
   - aarch64
-image: ghcr.io/metril/{arch}-coway-bridge
+image: ghcr.io/metril/coway-bridge
 services:
   - "mqtt:want"
-init: false
 startup: application
 boot: auto
 ingress: true
 ingress_port: 8099
+watchdog: http://[HOST]:[PORT:8099]/health
 panel_icon: mdi:air-purifier
 panel_title: Coway Bridge
 ports:

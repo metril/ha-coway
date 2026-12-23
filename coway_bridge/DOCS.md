@@ -6,6 +6,7 @@ Local control for the Coway Airmega 400S (AP-2015E). The purifier normally talks
 1. HA Settings, Apps, Repositories: add `https://github.com/metril/ha-coway`.
 2. Install **Coway Bridge**, start it. Needs an MQTT broker: auto-discovered from HA, or set manually (see MQTT broker).
 3. Open the **Coway Bridge** sidebar panel (debug UI).
+4. Recommended: turn on **Watchdog** on the app page, so Home Assistant restarts the app if its purifier listener stops.
 
 ## MQTT broker
 If `mqtt_host` is empty, the app asks the HA Supervisor for the broker of an installed MQTT app (host, port, credentials, TLS) and logs where it connected. All `mqtt_*` options are optional (shown under "Show unused optional configuration options"); any you set still takes precedence over the discovered values.
@@ -48,7 +49,30 @@ A purifier that is not connected when the app starts is published as `offline`, 
 
 `select.*_timer` ("Bedtime timer") is available only while the purifier is on and in Bedtime mode; commands sent in another mode are ignored (logged as a warning; the web API answers 409). `select.*_sensitivity` ("Smart sensitivity") can be set in any mode and affects how Smart mode reacts to dust. Register 000A: 1 = sensitive (High), 2 = moderate (Medium), 3 = insensitive (Low).
 
-Discovery configs go to `homeassistant/<platform>/airmega_400s_<mac>/<entity>/config`; unique IDs are `airmega_400s_<mac>_<entity>`.
+Each purifier has one retained discovery message, `homeassistant/device/airmega_400s_<mac>/config`; unique IDs are `airmega_400s_<mac>_<entity>`.
+
+If your broker restricts topics (ACL), the app's user needs:
+
+| Access | Topics | Purpose |
+|---|---|---|
+| publish | `coway_bridge/#` (your `mqtt_base_topic`) | State and availability |
+| subscribe | `coway_bridge/+/+/set` | Commands |
+| publish | `homeassistant/device/#` | Device discovery |
+| publish | `homeassistant/+/+/+/config` | 0.2.x discovery topics: migration and fallback |
+| subscribe | `homeassistant/status` | Re-send discovery when Home Assistant starts |
+| subscribe | `homeassistant/+/+/+/config` | Optional: notice that an older version ran, and migrate again |
+
+If `homeassistant/device/#` is refused, the app logs a warning and uses the 0.2.x per-entity topics.
+
+### Going back to 0.2.x
+These steps keep the entities, their IDs and your customisations. `<mac>` is the purifier's MAC in lowercase without separators (for example `0008dc000001`); repeat steps 3 and 5 for each purifier.
+1. Take a backup.
+2. Stop the app.
+3. Publish `{"migrate_discovery": true}` with the retain flag to `homeassistant/device/airmega_400s_<mac>/config`.
+4. Install and start the older version, and wait for the entities to be available.
+5. Publish an empty retained message to the same topic.
+
+Home Assistant logs harmless "conflicting MQTT discovery message" warnings at step 5. If you upgrade again later, the app migrates again by itself.
 
 ## Network (pfSense example)
 The purifier must reach this app on TCP 9090 while believing it talks to the cloud.

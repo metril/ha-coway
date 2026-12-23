@@ -1,52 +1,122 @@
 name: Build
+# Home Assistant offers an update as soon as main's config.yaml has a new version, so images are
+# published from the v* tag (pushed on the release branch) before that branch is merged.
 on:
+  pull_request:
   push:
     branches: [main]
     tags: ["v*"]
 
+permissions: {}
+
 env:
-  REGISTRY: ghcr.io
+  ARCHITECTURES: '["amd64", "aarch64"]'
+  IMAGE_NAME: coway-bridge
 
 jobs:
   ci:
+    if: github.event_name == 'push' # pull requests run ci.yml directly
     uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
 
-  build:
-    needs: ci
+  init:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: |
+          version=$(sed -n 's/^version: "\(.*\)"$/\1/p' coway_bridge/config.yaml)
+          [ -n "$version" ]
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match config.yaml version $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - id: matrix
+        uses: home-assistant/builder/actions/prepare-multi-arch-matrix@2026.09.0
+        with:
+          architectures: ${{ env.ARCHITECTURES }}
+          image-name: ${{ env.IMAGE_NAME }}
+
+  check:
+    if: github.event_name == 'pull_request'
+    needs: init
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.init.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: home-assistant/builder/actions/build-image@2026.09.0
+        with:
+          arch: ${{ matrix.arch }}
+          context: coway_bridge
+          image: ${{ matrix.image }}
+          image-tags: ${{ needs.init.outputs.version }}
+          version: ${{ needs.init.outputs.version }}
+          container-registry-password: ${{ secrets.GITHUB_TOKEN }} # unused without push
+          cosign: "false"
+          push: "false"
+
+  build:
+    if: github.ref_type == 'tag'
+    needs: [ci, init]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write # cosign keyless signing
       packages: write
     strategy:
       fail-fast: false
-      matrix:
-        arch: [amd64, aarch64]
-        include:
-          - {arch: amd64, platform: linux/amd64}
-          - {arch: aarch64, platform: linux/arm64}
+      matrix: ${{ fromJSON(needs.init.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: home-assistant/builder/actions/build-image@2026.09.0
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/metril/${{ matrix.arch }}-coway-bridge
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=semver,pattern={{version}}
-            type=sha
-      - uses: docker/build-push-action@v6
-        with:
+          arch: ${{ matrix.arch }}
           context: coway_bridge
-          platforms: ${{ matrix.platform }}
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+          image: ${{ matrix.image }}
+          image-tags: |
+            ${{ needs.init.outputs.version }}
+            latest
+          version: ${{ needs.init.outputs.version }}
+          container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+          push: "true"
+
+  manifest:
+    needs: [init, build]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      packages: write
+    steps:
+      - uses: home-assistant/builder/actions/publish-multi-arch-manifest@2026.09.0
+        with:
+          architectures: ${{ env.ARCHITECTURES }}
+          image-name: ${{ env.IMAGE_NAME }}
+          image-tags: |
+            ${{ needs.init.outputs.version }}
+            latest
+          container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+
+  published:
+    # main must never advertise a version whose image users cannot pull
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: init
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require a public image for both architectures
+        env:
+          IMAGE: ghcr.io/metril/coway-bridge:${{ needs.init.outputs.version }}
+        run: |
+          docker buildx imagetools inspect --raw "$IMAGE" |
+            jq -e '[.manifests[].platform.architecture] | contains(["amd64", "arm64"])'

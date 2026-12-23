@@ -3,7 +3,7 @@
 Integration surface (for relay.py / web.py / mqtt_bridge.py)
 -----------------------------------------------------------
 DeviceHub(allowed_macs=(), silence_timeout=150.0, snapshot_grace=2.0)
-  await hub.start(host, port, ssl_context) / await hub.stop();  hub.port (bound port)
+  await hub.start(host, port, ssl_context) / await hub.stop();  hub.port (bound port); hub.serving
   hub.add_state_callback(cb(mac, state))        state = device_state() dict, after every report
   hub.add_online_callback(cb(mac, online, fw))  connected/disconnected/replaced; re-fired if fw changes
   hub.add_frame_observer(cb(mac, direction, raw, decoded))
@@ -234,6 +234,10 @@ class DeviceHub:
             "sensor": dict(d["sensor"]),
             "snapshot": dict(d["snapshot"]),
         }
+
+    @property
+    def serving(self) -> bool:
+        return self._server is not None and self._server.is_serving()
 
     def macs(self) -> list[str]:
         return list(self._devices)

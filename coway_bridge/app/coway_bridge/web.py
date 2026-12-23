@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
+from aiohttp.web_log import AccessLogger
 
 from . import __version__, codec
 from . import registers as R
@@ -459,6 +460,7 @@ class WebApp:
         app.add_routes(
             [
                 web.get("/", self.h_index),
+                web.get("/health", self.h_health),
                 web.get("/api/state", self.h_state),
                 web.get("/api/frames", self.h_frames),
                 web.get("/api/capture", self.h_capture),
@@ -470,9 +472,16 @@ class WebApp:
 
     @web.middleware
     async def _guard(self, request: web.Request, handler):
-        if self.enforce_ingress and request.remote != SUPERVISOR_IP:
+        # the Supervisor watchdog is not the ingress proxy: /health alone is open, and says nothing
+        health = request.path == "/health" and request.method in ("GET", "HEAD")
+        if self.enforce_ingress and not health and request.remote != SUPERVISOR_IP:
             return web.Response(status=403, text="forbidden")
         return await handler(request)
+
+    async def h_health(self, request: web.Request) -> web.Response:
+        """Only the purifier listener counts: a restart fixes neither MQTT nor an absent unit."""
+        ok = self.hub.serving
+        return web.Response(status=200 if ok else 503, text="ok" if ok else "unavailable")
 
     async def h_index(self, request: web.Request) -> web.StreamResponse:
         return web.Response(
@@ -622,8 +631,14 @@ class WebApp:
                 self._waiters[mac].remove(entry)
 
 
+class _AccessLogger(AccessLogger):
+    def log(self, request, response, time) -> None:
+        if request.path != "/health":  # polled by the watchdog
+            super().log(request, response, time)
+
+
 async def start_web(webapp: WebApp, host: str, port: int) -> web.AppRunner:
-    runner = web.AppRunner(webapp.app, shutdown_timeout=1.0)
+    runner = web.AppRunner(webapp.app, shutdown_timeout=1.0, access_log_class=_AccessLogger)
     await runner.setup()
     await web.TCPSite(runner, host, port, shutdown_timeout=1.0).start()
     return runner

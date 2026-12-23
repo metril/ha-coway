@@ -1,13 +1,37 @@
 import asyncio
 import json
+import logging
+from types import SimpleNamespace
 
 import pytest
 from coway_bridge.config import Config
 from coway_bridge.server import DeviceHub
+from test_server import wait_for
 
+from coway_bridge import __version__
 from coway_bridge import mqtt_bridge as m
 
 MAC = "0008DC000001"
+DID = MAC.lower()
+RECORDED = {"devices": {MAC: {"device_discovery": True}}}
+DEVICE_CONFIG = f"homeassistant/device/airmega_400s_{DID}/config"
+PROBE = f"homeassistant/device/airmega_400s_{DID}/probe"
+ONLINE = (f"coway_bridge/{DID}/online", "online", True)
+# unique ids published by 0.2.10: they must never change
+UNIQUE_IDS = {
+    k: f"airmega_400s_0008dc000001_{k}"
+    for k in (
+        "fan",
+        "light",
+        "sensitivity",
+        "timer",
+        "pm10",
+        "aqi",
+        "light_sensor",
+        "pre_filter",
+        "max2_filter",
+    )
+}
 DEV = {
     "control": {1: 1, 2: 0, 3: 2, 7: 2, 8: 120, 0xA: 3, 0xE: 1, 0x18: 0},
     "sensor": {2: 5, 7: 894, 0x11: 30, 0x12: 100, 0x30: 7},
@@ -73,7 +97,7 @@ def test_discovery():
     assert (fan["speed_range_min"], fan["speed_range_max"]) == (1, 3)
     assert fan["preset_modes"] == ["Smart", "Bedtime", "Manual"]
     d = fan["device"]
-    assert (d["manufacturer"], d["model"], d["sw_version"]) == ("Coway", "AP-2015E", "0.0.0.13")
+    assert (d["manufacturer"], d["model"], d["sw_version"]) == ("Coway", "Airmega 400S", "0.0.0.13")
     assert d["name"] == "Airmega 400S" and d["identifiers"] == ["airmega_400s_0008dc000001"]
     assert fan["unique_id"] == "airmega_400s_0008dc000001_fan"
     assert all("default_entity_id" not in p and "object_id" not in p for _, p in msgs)
@@ -104,9 +128,14 @@ class FakeClient:
     sub_rc: list = [1]
     pub_rc = None
     puback_rc = None
+    refuse = None  # (topic, payload) -> True: PUBACK "not authorized"
+    crash = None  # (topic, payload) -> True: the first client's publish raises
+    birth_rc: list = [1]
+    old_rc: list = [1]  # subscriptions to the old discovery topics
 
     def __init__(self, *a, **kw):
         self.published = []
+        self.subscribed = []
         self.kw = kw
         self.messages = self._msgs()
         self._client = _FakePaho()
@@ -122,16 +151,25 @@ class FakeClient:
     async def __aexit__(self, *a):
         self.closed = True
 
-    async def subscribe(self, *a, **kw):
-        return FakeClient.sub_rc
+    async def subscribe(self, topic, *a, **kw):
+        self.subscribed.append(topic)
+        if topic.endswith("/config"):
+            return FakeClient.old_rc
+        return FakeClient.birth_rc if topic == m.BIRTH_TOPIC else FakeClient.sub_rc
 
     async def publish(self, topic, payload, qos=0, retain=False):
         if FakeClient.fail_first_publish and self is FakeClient.instances[0] and "/state" in topic:
             raise RuntimeError("boom")
+        if self is FakeClient.instances[0] and FakeClient.crash:
+            if FakeClient.crash(topic, payload):
+                raise RuntimeError("crash")
         self.published.append((topic, payload, retain))
         info = self._client.publish(topic, payload)
-        if FakeClient.puback_rc is not None:  # v5 PUBACK reason code via paho callback
-            self._client.on_publish(None, None, info.mid, FakeClient.puback_rc, None)
+        rc = FakeClient.puback_rc
+        if FakeClient.refuse and FakeClient.refuse(topic, payload):
+            rc = 0x87
+        if rc is not None:  # v5 PUBACK reason code via paho callback
+            self._client.on_publish(None, None, info.mid, rc, None)
         return FakeClient.pub_rc
 
 
@@ -144,6 +182,10 @@ def fake_mqtt(monkeypatch):
     FakeClient.sub_rc = [1]
     FakeClient.pub_rc = None
     FakeClient.puback_rc = None
+    FakeClient.refuse = None
+    FakeClient.crash = None
+    FakeClient.birth_rc = [1]
+    FakeClient.old_rc = [1]
     monkeypatch.setattr(aiomqtt, "Client", FakeClient)
     return FakeClient
 
@@ -294,8 +336,6 @@ def test_writes_for_shared():
 
 
 async def test_discovery_summary_logged_once_per_connect(fake_mqtt, caplog):
-    import logging
-
     caplog.set_level(logging.INFO)
     b = _bridge()
     task = asyncio.create_task(b.run())
@@ -469,7 +509,7 @@ async def test_absent_known_device_offlined_before_status_online(fake_mqtt, tmp_
     hub = DeviceHub()
     hub._dev(MAC)["online"] = True
     await _session(m.MqttBridge(hub, cfg), fake_mqtt)
-    assert json.loads((tmp_path / "devices.json").read_text()) == {"devices": {MAC: {}}}
+    assert json.loads((tmp_path / "devices.json").read_text()) == RECORDED
     # restart with no purifier connected
     pub = (await _session(m.MqttBridge(DeviceHub(), cfg), fake_mqtt)).published
     assert pub[:2] == [
@@ -563,3 +603,351 @@ async def test_base_topic_with_slashes(configured, base):
     ):
         await b.handle_command(topic, "ON")
     assert writes == [{1: 1}]
+
+
+def test_device_discovery_message():
+    topic, msg = m.device_discovery_message(MAC, "0.0.0.13", serial="TESTSERIAL")
+    assert topic == DEVICE_CONFIG
+    assert msg["origin"] == {
+        "name": "Coway Bridge",
+        "sw_version": __version__,
+        "support_url": "https://github.com/metril/ha-coway",
+    }
+    assert msg["device"]["identifiers"] == [f"airmega_400s_{DID}"]
+    assert msg["device"]["connections"] == [["mac", "00:08:dc:00:00:01"]]
+    comps = msg["components"]
+    assert {k: c["unique_id"] for k, c in comps.items()} == UNIQUE_IDS
+    shared = {k: msg[k] for k in ("availability", "availability_mode", "state_topic")}
+    # only the timer overrides a shared option (HA: component options win over root ones)
+    assert {k for k, c in comps.items() if set(c) & set(shared)} == {"timer"}
+    assert len(comps["timer"]["availability"]) == 3
+    # what HA merges equals the old per-entity config
+    old = m.discovery_messages(MAC, "0.0.0.13", serial="TESTSERIAL")
+    assert len(old) == len(comps)
+    for t, payload in old:
+        platform, key = t.split("/")[1], t.split("/")[-2]
+        merged = {**shared, "device": msg["device"], **comps[key]}
+        assert merged.pop("platform") == platform and merged == payload
+
+
+def test_entity_categories_and_device_info():
+    for serial in ("TESTSERIAL", None):
+        comps = m.device_discovery_message(MAC, serial=serial)[1]
+        old = m.discovery_messages(MAC, serial=serial)
+        for d in (comps["device"], old[0][1]["device"]):
+            assert (d["model"], d["model_id"]) == ("Airmega 400S", "AP-2015E")
+            assert d.get("serial_number") == serial and ("serial_number" in d) == bool(serial)
+        for payloads in (comps["components"], {t.split("/")[-2]: p for t, p in old}):
+            cats = {k: p.get("entity_category") for k, p in payloads.items()}
+            assert {k: v for k, v in cats.items() if v} == {
+                "sensitivity": "config",
+                "pre_filter": "diagnostic",
+                "max2_filter": "diagnostic",
+            }
+
+
+def _old_topics():
+    return [t for t, _ in m.discovery_messages(MAC)]
+
+
+def _expected_migration():
+    """(topic, kind, retained) of every publish of a complete migration, in order."""
+    return [
+        (PROBE, "empty", False),
+        *[(t, "migrate", True) for t in _old_topics()],
+        (DEVICE_CONFIG, "config", True),
+        *[(t, "empty", True) for t in _old_topics()],
+    ]
+
+
+def _discovery(client):
+    """The client's publishes under the discovery prefix, payloads classified."""
+
+    def kind(p):
+        if not p:
+            return "empty"
+        return "migrate" if json.loads(p) == {"migrate_discovery": True} else "config"
+
+    return [(t, kind(p), r) for t, p, r in client.published if t.startswith("homeassistant/")]
+
+
+def _tmp_bridge(tmp_path):
+    hub = _bridge().hub
+    b = m.MqttBridge(hub, Config(mqtt_host="x", data_dir=str(tmp_path)))
+    b.retry_delay = 0.01
+    return b
+
+
+def _devices(tmp_path):
+    return json.loads((tmp_path / "devices.json").read_text())
+
+
+async def test_migration_sequence_then_device_config_only(fake_mqtt, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    pub = await _session(_tmp_bridge(tmp_path), fake_mqtt)
+    assert _discovery(pub) == _expected_migration()
+    assert pub.published.index(ONLINE) > max(
+        i for i, (t, *_) in enumerate(pub.published) if t.startswith("homeassistant/")
+    )
+    assert _devices(tmp_path) == RECORDED
+    assert "device format" in caplog.text and "old format" not in caplog.text
+    # migrated: only the device config, and devices.json is left alone
+    raw = json.dumps(RECORDED, indent=3)
+    (tmp_path / "devices.json").write_text(raw)
+    pub = await _session(_tmp_bridge(tmp_path), fake_mqtt)
+    assert _discovery(pub) == [(DEVICE_CONFIG, "config", True)]
+    assert (tmp_path / "devices.json").read_text() == raw
+
+
+async def test_lost_devices_file_reruns_without_deleting_device(fake_mqtt, tmp_path):
+    await _session(_tmp_bridge(tmp_path), fake_mqtt)
+    (tmp_path / "devices.json").unlink()
+    pub = await _session(_tmp_bridge(tmp_path), fake_mqtt)
+    assert _discovery(pub) == _expected_migration()
+    assert (DEVICE_CONFIG, "", True) not in pub.published
+    assert _devices(tmp_path) == RECORDED
+
+
+@pytest.mark.parametrize("step", range(20))
+async def test_crash_mid_migration_finishes_on_reconnect(fake_mqtt, tmp_path, step):
+    n = []
+
+    def crash(topic, payload):
+        if topic.startswith("homeassistant/"):
+            n.append(1)
+        return len(n) == step + 1
+
+    fake_mqtt.crash = crash
+    b = _tmp_bridge(tmp_path)
+    task = asyncio.create_task(b.run())
+    await wait_for(
+        lambda: len(fake_mqtt.instances) > 1 and ONLINE in fake_mqtt.instances[1].published
+    )
+    b.request_stop()
+    await asyncio.wait_for(task, 3)
+    first, second = fake_mqtt.instances[:2]
+    assert _discovery(first) == _expected_migration()[:step] and ONLINE not in first.published
+    assert _discovery(second) == _expected_migration()
+    assert _devices(tmp_path) == RECORDED
+
+
+async def test_refused_probe_uses_old_format_and_retries(fake_mqtt, tmp_path, caplog):
+    fake_mqtt.refuse = lambda t, p: t.startswith("homeassistant/device/")
+    b = _tmp_bridge(tmp_path)
+    b.hub._dev("0008DC000002")["online"] = True
+    for _ in range(2):  # every connect probes again
+        caplog.clear()
+        pub = await _session(b, fake_mqtt)
+        mine = [x for x in _discovery(pub) if DID in x[0]]
+        assert mine == [(PROBE, "empty", False), *[(t, "config", True) for t in _old_topics()]]
+        sent = [(t, json.loads(p)) for t, p, _ in pub.published if t in _old_topics()]
+        assert sent == m.discovery_messages(MAC)
+        warns = [
+            r.getMessage() for r in caplog.records if "homeassistant/device/#" in r.getMessage()
+        ]
+        assert len(warns) == 1
+        assert not [r for r in caplog.records if r.levelname == "ERROR"]
+        assert _devices(tmp_path)["devices"][MAC] == {}
+        b._stop.clear()
+
+
+async def test_refused_device_config_republishes_old(fake_mqtt, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    fake_mqtt.refuse = lambda t, p: t == DEVICE_CONFIG
+    pub = await _session(_tmp_bridge(tmp_path), fake_mqtt)
+    expected = _expected_migration()[:11]
+    assert _discovery(pub) == expected + [(t, "config", True) for t in _old_topics()]
+    assert _devices(tmp_path) == {"devices": {MAC: {}}}
+    assert "homeassistant/device/#" in caplog.text and "old format" in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["migrate", "empty"])
+async def test_refused_old_topic_step_is_not_recorded(fake_mqtt, tmp_path, kind):
+    bad = _old_topics()[3]
+    fake_mqtt.refuse = lambda t, p: t == bad and bool(p) == (kind == "migrate")
+    await _session(_tmp_bridge(tmp_path), fake_mqtt)
+    assert _devices(tmp_path) == {"devices": {MAC: {}}}
+
+
+async def test_serial_and_firmware_changes_republish(fake_mqtt, tmp_path):
+    (tmp_path / "devices.json").write_text(json.dumps(RECORDED))
+    b = _tmp_bridge(tmp_path)
+    b.hub._sessions[MAC] = SimpleNamespace(serial="TESTSERIAL")
+    task = asyncio.create_task(b.run())
+    await wait_for(lambda: fake_mqtt.instances and ONLINE in fake_mqtt.instances[0].published)
+    pub = fake_mqtt.instances[0]
+
+    async def configs():
+        await asyncio.sleep(0.02)
+        return [json.loads(p) for t, p, _ in pub.published if t == DEVICE_CONFIG]
+
+    assert [c["device"]["serial_number"] for c in await configs()] == ["TESTSERIAL"]
+    b._on_online(MAC, True, None)
+    del b.hub._sessions[MAC]
+    b._on_online(MAC, False, None)
+    assert len(await configs()) == 1
+    b.hub._sessions[MAC] = SimpleNamespace(serial="TESTSERIAL2")
+    b._on_online(MAC, True, None)
+    assert (await configs())[-1]["device"]["serial_number"] == "TESTSERIAL2"
+    b._on_online(MAC, True, "0.0.0.14")
+    assert (await configs())[-1]["device"]["sw_version"] == "0.0.0.14"
+    assert len(await configs()) == 3
+    b.request_stop()
+    await asyncio.wait_for(task, 3)
+
+
+async def test_refused_birth_subscription_keeps_session(feed_mqtt, caplog):
+    feed_mqtt.birth_rc = [0x87]
+    b = _bridge()
+    writes = _writes(b)
+    pub = await _session(b, feed_mqtt, [_msg(f"coway_bridge/{DID}/power/set", "ON")])
+    assert len(feed_mqtt.instances) == 1 and writes == [{1: 1}] and ONLINE in pub.published
+    assert pub.subscribed == ["coway_bridge/+/+/set", "homeassistant/status"]
+    assert any(
+        r.levelname == "WARNING" and "homeassistant/status" in r.getMessage()
+        for r in caplog.records
+    )
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+@pytest.fixture
+def inbox(feed_mqtt):
+    """Messages to deliver to the running session, at any time."""
+    q: asyncio.Queue = asyncio.Queue()
+
+    async def msgs(self):
+        while True:
+            yield await q.get()
+
+    feed_mqtt._msgs = msgs
+    return q
+
+
+async def _started(b, fake):
+    task = asyncio.create_task(b.run())
+    await wait_for(lambda: fake.instances and ONLINE in fake.instances[0].published)
+    return task, fake.instances[0].published
+
+
+async def test_birth_republishes_once(fake_mqtt, inbox, tmp_path):
+    (tmp_path / "devices.json").write_text(json.dumps(RECORDED))
+    b = _tmp_bridge(tmp_path)
+    b.birth_delay = 0.02
+    task, pub = await _started(b, fake_mqtt)
+    n = len(pub)
+    inbox.put_nowait(_msg("homeassistant/status", "online", retain=True))
+    inbox.put_nowait(_msg("homeassistant/status", "offline"))
+    await asyncio.sleep(0.1)
+    assert len(pub) == n
+    for _ in range(3):
+        inbox.put_nowait(_msg("homeassistant/status", "online"))
+    await wait_for(lambda: len(pub) >= n + 4)
+    await asyncio.sleep(0.1)
+    assert [t for t, *_ in pub[n:]] == [
+        "coway_bridge/status",
+        DEVICE_CONFIG,
+        f"coway_bridge/{DID}/state",
+        f"coway_bridge/{DID}/online",
+    ]
+    b.request_stop()
+    await asyncio.wait_for(task, 3)
+
+
+async def test_commands_handled_during_birth_delay(fake_mqtt, inbox, monkeypatch):
+    monkeypatch.setattr(m.random, "uniform", lambda lo, hi: hi)
+    b = _bridge()
+    b.birth_delay = 60
+    writes = _writes(b)
+    task, pub = await _started(b, fake_mqtt)
+    n = len(pub)
+    inbox.put_nowait(_msg("homeassistant/status", "online"))
+    inbox.put_nowait(_msg(f"coway_bridge/{DID}/power/set", "ON"))
+    await wait_for(lambda: writes == [{1: 1}])
+    assert len(pub) == n
+    b.request_stop()
+    await asyncio.wait_for(task, 1)  # the pending republish is cancelled with the session
+
+
+OLD_FILTER = f"homeassistant/+/airmega_400s_{DID}/+/config"
+
+
+def _retained_old(payload='{"name": "x"}'):
+    return [_msg(t, payload, retain=True) for t in _old_topics()]
+
+
+async def test_reupgrade_after_downgrade_migrates_again(fake_mqtt, inbox, tmp_path):
+    (tmp_path / "devices.json").write_text(json.dumps(RECORDED))
+    b = _tmp_bridge(tmp_path)
+    writes = _writes(b)
+    task, _ = await _started(b, fake_mqtt)
+    client = fake_mqtt.instances[0]
+    assert OLD_FILTER in client.subscribed
+    assert _discovery(client) == [(DEVICE_CONFIG, "config", True)]
+    for msg in _retained_old():
+        inbox.put_nowait(msg)
+    expected = [(DEVICE_CONFIG, "config", True), *_expected_migration()]
+    await wait_for(lambda: len(_discovery(client)) >= len(expected))
+    for msg in _retained_old():  # late redelivery: no second migration
+        inbox.put_nowait(msg)
+    await asyncio.sleep(0.05)
+    assert _discovery(client) == expected
+    assert _devices(tmp_path) == RECORDED and not writes
+    b.request_stop()
+    await asyncio.wait_for(task, 3)
+
+
+async def test_late_retained_after_first_migration_ignored(fake_mqtt, inbox, tmp_path):
+    (tmp_path / "devices.json").write_text(json.dumps({"devices": {MAC: {}}}))
+    b = _tmp_bridge(tmp_path)
+    task, _ = await _started(b, fake_mqtt)
+    for msg in _retained_old():
+        inbox.put_nowait(msg)
+    await asyncio.sleep(0.05)
+    assert _discovery(fake_mqtt.instances[0]) == _expected_migration()
+    assert _devices(tmp_path) == RECORDED
+    b.request_stop()
+    await asyncio.wait_for(task, 3)
+
+
+async def test_old_topic_of_absent_purifier_only_clears_flag(feed_mqtt, tmp_path):
+    (tmp_path / "devices.json").write_text(json.dumps(RECORDED))
+    b = m.MqttBridge(DeviceHub(), Config(mqtt_host="x", data_dir=str(tmp_path)))
+    marker = _msg(_old_topics()[0], '{"migrate_discovery": true}', retain=True)
+    pub = await _session(b, feed_mqtt, [marker])
+    assert _discovery(pub) == []
+    assert _devices(tmp_path) == {"devices": {MAC: {}}}
+
+
+async def test_unrelated_discovery_messages_ignored(feed_mqtt, tmp_path, monkeypatch):
+    (tmp_path / "devices.json").write_text(json.dumps(RECORDED))
+    b = _tmp_bridge(tmp_path)
+    handled: list = []
+
+    async def handle(*a):
+        handled.append(a)
+
+    monkeypatch.setattr(b, "handle_command", handle)
+    old = _old_topics()[0]
+    msgs = [
+        _msg(old, "", retain=True),
+        _msg(old, "{}"),  # not retained: our own publish echoed
+        _msg(old.replace(DID, "0008dc000002"), "{}", retain=True),
+        _msg(f"homeassistant/fan/airmega_400s_{DID}/other/config", "{}", retain=True),
+        _msg(DEVICE_CONFIG, "{}", retain=True),
+    ]
+    pub = await _session(b, feed_mqtt, msgs)
+    assert _discovery(pub) == [(DEVICE_CONFIG, "config", True)]
+    assert _devices(tmp_path) == RECORDED and not handled
+
+
+async def test_refused_old_topic_subscription_keeps_session(fake_mqtt, tmp_path, caplog):
+    fake_mqtt.old_rc = [0x87]
+    other = "0008DC000002"
+    devices = {MAC: {"device_discovery": True}, other: {"device_discovery": True}}
+    (tmp_path / "devices.json").write_text(json.dumps({"devices": devices}))
+    pub = await _session(_tmp_bridge(tmp_path), fake_mqtt)
+    assert len(fake_mqtt.instances) == 1 and ONLINE in pub.published
+    assert _discovery(pub) == [(DEVICE_CONFIG, "config", True)]
+    warns = [r for r in caplog.records if "/+/config" in r.getMessage()]
+    assert [r.levelname for r in warns] == ["WARNING"]
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]

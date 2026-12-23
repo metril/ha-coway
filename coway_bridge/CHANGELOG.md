@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+- MQTT: one device discovery message replaces nine. Existing entities keep their unique IDs, entity IDs and history; the migration runs once, automatically. If the broker's ACL refuses `homeassistant/device/#`, the app logs a warning and keeps the old format. Home Assistant may log "conflicting MQTT discovery message" warnings once during the migration; they are harmless. Read "Going back to 0.2.x" in the docs before downgrading.
+- MQTT: discovery is re-sent when Home Assistant announces it has started (`homeassistant/status`).
+- Home Assistant device page: filter sensors are now diagnostic and Smart sensitivity is a configuration entity, so they move to those sections. The device shows its model name, model ID and serial number.
+- One multi-arch image, `ghcr.io/metril/coway-bridge`, now signed.
+- Watchdog support (turn on **Watchdog** on the app page), a custom AppArmor profile, option descriptions, an icon and a logo.
+
 ## 0.2.10
 Bug fixes and lower memory use.
 
