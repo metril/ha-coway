@@ -1,11 +1,14 @@
 import asyncio
+import io
 import logging
+import zipfile
 
 import pytest
 from aiohttp import ClientSession
 from aiohttp.test_utils import TestClient, TestServer
+from coway_bridge.config import Config
 from coway_bridge.server import DeviceHub, build_ssl_context, ensure_cert
-from coway_bridge.web import WebApp, bound_port, start_web
+from coway_bridge.web import STATIC, WebApp, bound_port, start_web
 from test_server import CTL, HDR, MAC, SEN, Purifier, wait_for
 
 from coway_bridge import codec
@@ -410,3 +413,89 @@ async def test_version_reported(env):
     hub, web, c = env
     s = await (await c.get("/api/state")).json()
     assert s["bridge"]["version"] == __version__
+
+
+@pytest.fixture
+async def stuck_env(tmp_path):
+    cert, key = ensure_cert(tmp_path)
+    hub = DeviceHub(silence_timeout=10, reply_timeout=0.2)
+    await hub.start("127.0.0.1", 0, build_ssl_context(cert, key))
+    web = WebApp(hub, Config(data_dir=str(tmp_path / "data")), ack_timeout=5)
+    (tmp_path / "data").mkdir()
+    client = TestClient(TestServer(web.app))
+    await client.start_server()
+    yield hub, web, client, tmp_path / "data"
+    await client.close()
+    await hub.stop()
+
+
+RETRIED = "Purifier stopped responding. Reconnecting; the command will be retried."
+
+
+async def test_stuck_command_answers_at_once_and_records_frames(stuck_env):
+    hub, web, c, data = stuck_env
+    p = await connect(hub, web)
+    r = await asyncio.wait_for(
+        c.post(f"/api/devices/{MAC}/command", json={"type": "power", "value": "off"}), 2
+    )
+    assert r.status == 504 and (await r.json())["error"] == RETRIED
+    await wait_for(lambda: list(data.glob("stuck-*.log")))
+    await wait_for(lambda: list(data.glob("stuck-*.log"))[0].read_text())
+    lines = list(data.glob("stuck-*.log"))[0].read_text().splitlines()
+    ts, direction, mac, raw = lines[-1].split()
+    assert ts.endswith("Z") and direction == "A>P" and mac == MAC
+    assert codec.decode_frame(bytes.fromhex(raw)).body == "A1012QG"
+    assert any(" P>A " in x for x in lines)
+    p.w.close()
+
+
+async def test_drop_without_kept_write_does_not_promise_a_retry(stuck_env):
+    hub, web, c, data = stuck_env
+    p = await connect(hub, web)
+    t = asyncio.create_task(c.post(f"/api/devices/{MAC}/command", json={"type": "snapshot"}))
+    await wait_for(lambda: web._waiters.get(MAC))
+    await hub._drop(hub.session(MAC), "test")
+    r = await asyncio.wait_for(t, 2)
+    assert r.status == 504
+    assert (await r.json())["error"] == "Purifier stopped responding. Reconnecting."
+    p.w.close()
+
+
+async def test_only_three_stuck_files_kept(stuck_env):
+    hub, web, c, data = stuck_env
+    p = await connect(hub, web)
+    (data / "frames.log").write_text("keep")
+    for i in range(5):
+        (data / f"stuck-2000010{i}T000000Z.log").write_text("old")
+    await web._on_stuck(MAC, False)
+    p.w.close()
+    names = sorted(p.name for p in data.glob("stuck-*.log"))
+    assert len(names) == 3 and names[:2] == [
+        "stuck-20000103T000000Z.log",
+        "stuck-20000104T000000Z.log",
+    ]
+    assert (data / "frames.log").exists()
+
+
+async def test_stuck_file_write_error_is_only_logged(stuck_env, caplog):
+    hub, web, c, data = stuck_env
+    data.rmdir()
+    data.write_text("not a directory")
+    await web._on_stuck(MAC, False)
+    assert "could not write" in caplog.text
+
+
+async def test_diagnostics_zip(stuck_env):
+    hub, web, c, data = stuck_env
+    for name in ("stuck-1.log", "frames.log", "frames.log.1", "coway.key", "devices.json"):
+        (data / name).write_text(name)
+    (data / "sub").mkdir()
+    (data / "sub" / "stuck-2.log").write_text("x")
+    r = await c.get("/api/diagnostics")
+    assert r.status == 200 and "attachment" in r.headers["Content-Disposition"]
+    z = zipfile.ZipFile(io.BytesIO(await r.read()))
+    assert sorted(z.namelist()) == ["frames.log", "frames.log.1", "stuck-1.log"]
+    assert z.read("stuck-1.log") == b"stuck-1.log"
+    web.enforce_ingress = True
+    assert (await c.get("/api/diagnostics")).status == 403
+    assert 'href="api/diagnostics"' in (STATIC / "index.html").read_text()

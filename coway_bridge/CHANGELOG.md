@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+- Fix: the app now notices when the purifier stops answering commands although it keeps sending reports, and reconnects it by itself (at most once every 10 minutes). Before, control from Home Assistant failed silently until the app was restarted. A command that was not confirmed is sent once more after the reconnect, if it is less than 2 minutes old.
+- Why the purifier stops answering is not known yet: this release recovers from it and records what happened. It does not prevent it. See "Troubleshooting" in the docs.
+- The app now acknowledges every kind of report from the purifier, not only the three it knew, in case a missing acknowledgement is the cause. Unknown messages are logged once per connection.
+- The state shown in Home Assistant is corrected from the full register read after a reconnect.
+- Web UI: a **Diagnostics** button on the Diagnostics tab downloads the records. Lines in `frames.log` now have timestamps.
+
 ## 0.3.0
 - MQTT: one device discovery message replaces nine. Existing entities keep their unique IDs, entity IDs and history; the migration runs once, automatically. If the broker's ACL refuses `homeassistant/device/#`, the app logs a warning and keeps the old format. Home Assistant may log "conflicting MQTT discovery message" warnings once during the migration; they are harmless. Read "Going back to 0.2.x" in the docs before downgrading.
 - MQTT: discovery is re-sent when Home Assistant announces it has started (`homeassistant/status`).

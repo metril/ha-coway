@@ -3,7 +3,7 @@ import asyncio
 import pytest
 from coway_bridge.relay import Relay, split_host
 from coway_bridge.server import DeviceHub, build_ssl_context, ensure_cert
-from test_server import CTL, HDR, MAC, Purifier, wait_for
+from test_server import CTL, HDR, MAC, SEN, Purifier, wait_for
 
 from coway_bridge import codec
 
@@ -450,3 +450,23 @@ async def test_ws_pushes_connections_on_upstream_and_mqtt(env):
         await ws.close()
     finally:
         await client.close()
+
+
+async def test_own_check_is_not_forwarded_to_the_cloud(env):
+    hub, relay, up, dirs = env
+    hub.reply_timeout = 0.2
+    p = await Purifier.connect(hub.port)
+    p.send("A1000QMV0.0.0.13")
+    await _up(relay)
+    await _clear_snapshot_poll(p, relay)
+    p.send(SEN)  # marker: everything sent before it has reached the cloud
+    await wait_for(lambda: any(codec.decode_frame(x).body == SEN for x in up.frames))
+    n = len(up.frames)
+    assert await hub.write(MAC, {1: 1})  # no change: never acked, so the app checks
+    assert (await p.recv_until("A1012QG")).body == "A1012QG"
+    p.send("A1012SM000100010001")
+    await wait_for(lambda: hub.device_state(MAC)["snapshot"].get(1) == 1)
+    p.send(CTL)
+    await wait_for(lambda: len(up.frames) > n)
+    assert [codec.decode_frame(x).body for x in up.frames[n:]] == [CTL]
+    assert hub.session(MAC) is not None and hub.session(MAC).online

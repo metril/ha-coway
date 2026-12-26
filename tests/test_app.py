@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 
 from aiohttp import ClientSession
 from coway_bridge.__main__ import App
@@ -30,7 +31,8 @@ async def test_full_app_smoke(tmp_path):
             assert j["devices"][0]["mac"] == MAC
             assert (await s.get(f"{base}/")).status == 200
         await asyncio.sleep(0.05)
-        assert (tmp_path / "frames.log").stat().st_size > 0
+        line = (tmp_path / "frames.log").read_text().splitlines()[0]
+        assert re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z (P>A|A>P) ", line), line
         p.w.close()
     finally:
         await app.stop()

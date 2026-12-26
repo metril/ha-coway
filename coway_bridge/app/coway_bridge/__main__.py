@@ -10,6 +10,7 @@ import logging.handlers
 import os
 import signal
 import threading
+import time
 from pathlib import Path
 
 from .config import load_config
@@ -30,6 +31,9 @@ def _frame_logger(data_dir: str):
     h = logging.handlers.RotatingFileHandler(
         Path(data_dir) / "frames.log", maxBytes=2_000_000, backupCount=3
     )
+    fmt = logging.Formatter("%(asctime)s.%(msecs)03dZ %(message)s", "%Y-%m-%dT%H:%M:%S")
+    fmt.converter = time.gmtime
+    h.setFormatter(fmt)
     lg = logging.getLogger("coway_bridge.frames")
     lg.propagate = False
     lg.addHandler(h)

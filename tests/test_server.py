@@ -432,3 +432,260 @@ async def test_frame_burst_yields_to_event_loop(hub):
     finally:
         t.cancel()
     assert max(per_tick.values()) <= 4096 // len(frame) + 1  # at most one read chunk per tick
+
+
+# --- recovering a purifier that stopped answering -----------------------------------
+
+
+@pytest.fixture
+async def start_hub(tmp_path):
+    cert, key = ensure_cert(tmp_path)
+    hubs = []
+
+    async def start(**kw):
+        kw = {"silence_timeout": 5, "reply_timeout": 0.2, **kw}
+        h = DeviceHub(**kw)
+        await h.start("127.0.0.1", 0, build_ssl_context(cert, key))
+        hubs.append(h)
+        return h
+
+    yield start
+    for h in hubs:
+        await h.stop()
+
+
+def snap(**regs):
+    """A1012SM body; keywords are r<reg>=value."""
+    return "A1012SM" + codec.build_regs({int(k[1:], 16): v for k, v in regs.items()})
+
+
+W = "A1011QG"
+
+
+class Fake:
+    """Connected fake purifier: records what it gets, answers only what it is told to."""
+
+    def __init__(self, p, on_probe=None, on_write=None):
+        self.p, self.on_probe, self.on_write = p, on_probe, on_write
+        self.got: list[str] = []
+        self.closed = False
+        self.task = asyncio.create_task(self._run())
+
+    async def _run(self):
+        try:
+            while (f := await self.p.recv(timeout=30)) is not None:
+                self.got.append(f.body)
+                reply = self.on_probe if f.body == "A1012QG" else None
+                if f.body.startswith(W):
+                    reply = self.on_write
+                if reply:
+                    self.p.send(reply)
+        except (ConnectionError, OSError):
+            pass
+        self.closed = True
+
+    def writes(self):
+        return [b for b in self.got if b.startswith(W)]
+
+    def probes(self):
+        return self.got.count("A1012QG")
+
+
+async def fake(hub, **kw):
+    old = hub.session(MAC)
+    p = await Purifier.connect(hub.port)
+    f = Fake(p, **kw)
+    p.send(SEN)
+    await wait_for(lambda: hub.session(MAC) not in (None, old) and f.probes() == 1)
+    return f
+
+
+async def gone(hub, f):
+    await wait_for(lambda: f.closed and hub.session(MAC) is None)
+
+
+def body(pairs):
+    return codec.write_body(pairs)
+
+
+async def test_ignored_command_drops_and_is_resent_after_reconnect(start_hub, caplog):
+    h = await start_hub()
+    a = await fake(h)
+    a.p.send(CTL)
+    assert await asyncio.wait_for(h.write(MAC, {1: 0}), 0.15)  # returns without waiting
+    a.p.send(SEN)  # reports do not prove it is answering
+    await gone(h, a)
+    assert a.writes() == [body({1: 0})] and a.probes() == 2
+    assert "stopped answering" in caplog.text
+    b = await fake(h, on_write="A1011SM0000")
+    assert not b.writes()  # not before the first snapshot
+    b.p.send(snap(r1=1))
+    await wait_for(lambda: b.writes() == [body({1: 0})])
+    await asyncio.sleep(0.7)
+    assert not b.closed and b.writes() == [body({1: 0})] and b.probes() == 1
+
+
+async def test_no_change_write_without_ack_is_not_dropped(start_hub):
+    h = await start_hub()
+    f = await fake(h, on_probe=snap(r1=1))
+    await h.write(MAC, {1: 1})
+    await wait_for(lambda: f.probes() == 2)
+    await asyncio.sleep(0.6)
+    assert not f.closed and f.writes() == [body({1: 1})] and f.probes() == 2
+
+
+async def test_acked_write_needs_no_check(start_hub):
+    h = await start_hub()
+    f = await fake(h, on_write="A1011SM0000")
+    await h.write(MAC, {1: 1})
+    await asyncio.sleep(0.6)
+    assert not f.closed and f.probes() == 1
+
+
+async def test_ignored_write_is_resent_once_then_dropped(start_hub):
+    h = await start_hub()
+    f = await fake(h, on_probe=snap(r1=1))
+    await h.write(MAC, {1: 0})
+    await gone(h, f)
+    assert f.writes() == [body({1: 0})] * 2
+
+
+async def test_write_during_a_check_is_checked_too(start_hub):
+    h = await start_hub()
+    f = await fake(h, on_probe=snap(r3=2))
+    await h.write(MAC, {3: 2})
+    await h.write(MAC, {3: 3})
+    f.p.send("A1011SM0000")  # only one of the two is acked
+    await gone(h, f)
+    assert f.writes() == [body({3: 2}), body({3: 3}), body({3: 3})]
+
+
+async def test_earlier_ack_does_not_count_for_a_later_write(start_hub):
+    h = await start_hub()
+    f = await fake(h)
+    f.p.send("A1011SM0000")
+    await wait_for(lambda: h.session(MAC).last_reply)
+    await h.write(MAC, {1: 0})
+    await gone(h, f)
+
+
+async def test_idle_check_drops_after_two_misses(start_hub):
+    h = await start_hub(idle_check=0.3, reply_timeout=0.1)
+    f = await fake(h)
+    await gone(h, f)
+    assert f.probes() == 3  # on connect, then two idle checks
+
+
+async def test_idle_check_answered_keeps_connection(start_hub):
+    h = await start_hub(idle_check=0.2, reply_timeout=0.1)
+    f = await fake(h, on_probe=snap(r1=1))
+    await wait_for(lambda: f.probes() >= 5)
+    assert not f.closed
+
+
+async def test_no_idle_check_while_relayed(start_hub):
+    h = await start_hub(idle_check=0.2, reply_timeout=0.1)
+    f = await fake(h)
+    h.session(MAC).relayed = True
+    await asyncio.sleep(0.8)
+    assert not f.closed and f.probes() == 1
+
+
+async def test_drops_are_rate_limited_per_mac(start_hub, caplog):
+    h = await start_hub(idle_check=0.15, reply_timeout=0.05, drop_interval=600)
+    a = await fake(h)
+    await gone(h, a)
+    b = await fake(h)
+    await wait_for(lambda: b.probes() >= 6)
+    assert not b.closed and caplog.text.count("not dropping") == 1
+    h._dropped[MAC] -= 600
+    await gone(h, b)
+
+
+async def test_unconfirmed_write_expires(start_hub):
+    h = await start_hub(resend_ttl=0.5)
+    a = await fake(h)
+    await h.write(MAC, {1: 0})
+    await gone(h, a)
+    await asyncio.sleep(0.2)
+    b = await fake(h)
+    b.p.send(snap(r1=1))
+    await asyncio.sleep(0.3)
+    assert not b.writes()
+
+
+async def test_newer_command_replaces_unconfirmed_write(start_hub):
+    h = await start_hub()
+    a = await fake(h)
+    await h.write(MAC, {1: 0})
+    await gone(h, a)
+    b = await fake(h, on_write="A1011SM0000")
+    await h.write(MAC, {3: 2})
+    b.p.send(snap(r1=1))
+    await asyncio.sleep(0.3)
+    assert b.writes() == [body({3: 2})]
+
+
+async def test_resend_skipped_when_values_already_match(start_hub):
+    h = await start_hub()
+    a = await fake(h)
+    await h.write(MAC, {1: 0})
+    await gone(h, a)
+    b = await fake(h)
+    b.p.send(snap(r1=0))
+    await asyncio.sleep(0.3)
+    assert not b.writes()
+
+
+async def test_never_resent_across_a_second_reconnect(start_hub):
+    h = await start_hub(drop_interval=0)
+    a = await fake(h)
+    await h.write(MAC, {1: 0})
+    await gone(h, a)
+    b = await fake(h, on_probe=None)
+    b.p.send(snap(r1=1))
+    await gone(h, b)
+    c = await fake(h)
+    c.p.send(snap(r1=1))
+    await asyncio.sleep(0.3)
+    assert b.writes() == [body({1: 0})] and not c.writes()
+
+
+async def test_relayed_resend_uses_first_settings_report(start_hub):
+    h = await start_hub()
+    a = await fake(h)
+    await h.write(MAC, {1: 0})
+    await gone(h, a)
+    b = await fake(h, on_write="A1011SM0000")
+    h.session(MAC).relayed = True
+    b.p.send(CTL)
+    await wait_for(lambda: b.writes() == [body({1: 0})])
+
+
+async def test_snapshot_updates_control(start_hub):
+    h = await start_hub()
+    seen = []
+    h.add_state_callback(lambda m, st: seen.append(st["control"].get(1)))
+    f = await fake(h)
+    f.p.send(CTL)
+    f.p.send(snap(r1=0, rE=7))
+    await wait_for(lambda: h.device_state(MAC)["snapshot"].get(0xE) == 7)
+    st = h.device_state(MAC)
+    assert st["control"][1] == 0 and st["control"][0xE] == 1 and seen[-1] == 0
+
+
+async def test_every_report_is_acked_and_unknown_ones_logged_once(start_hub, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO)
+    h = await start_hub()
+    f = await fake(h)
+    f.p.send("A1051RM0001")
+    f.p.send("A1051RM0002")
+    await wait_for(lambda: f.got.count("A1051SG") == 2)
+    logged = [r.getMessage() for r in caplog.records if "unknown message" in r.getMessage()]
+    assert len(logged) == 1 and "A1051RM" in logged[0] and "0001" in logged[0]
+    h.session(MAC).relayed = True
+    f.p.send("A1051RM0003")
+    await asyncio.sleep(0.2)
+    assert f.got.count("A1051SG") == 2

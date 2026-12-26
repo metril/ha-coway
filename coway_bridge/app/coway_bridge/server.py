@@ -2,10 +2,13 @@
 
 Integration surface (for relay.py / web.py / mqtt_bridge.py)
 -----------------------------------------------------------
-DeviceHub(allowed_macs=(), silence_timeout=150.0, snapshot_grace=2.0)
+DeviceHub(allowed_macs=(), silence_timeout=150.0, snapshot_grace=2.0, reply_timeout=3.0,
+          idle_check=900.0, drop_interval=600.0, resend_ttl=120.0)
   await hub.start(host, port, ssl_context) / await hub.stop();  hub.port (bound port); hub.serving
   hub.add_state_callback(cb(mac, state))        state = device_state() dict, after every report
   hub.add_online_callback(cb(mac, online, fw))  connected/disconnected/replaced; re-fired if fw changes
+  hub.add_stuck_callback(cb(mac, kept))         about to drop an unanswering purifier; kept = a
+        write will be resent after the reconnect
   hub.add_frame_observer(cb(mac, direction, raw, decoded))
         direction "P>A" (purifier to app) or "A>P" (app to purifier); a relay may emit its own
         directions via hub.notify_frame(). decoded is a codec.Frame or None if undecodable.
@@ -13,6 +16,7 @@ DeviceHub(allowed_macs=(), silence_timeout=150.0, snapshot_grace=2.0)
                             "control": {reg:val}, "sensor": {reg:val}, "snapshot": {reg:val}}
   hub.macs() -> list[str];  hub.session(mac) -> Session | None
   await hub.write(mac, {reg: val}) -> bool      A1011QG (dropped + warning when offline)
+        returns once sent; a background task checks it took effect (see DeviceHub._check)
   await hub.request_snapshot(mac) -> bool       A1012QG
   await hub.send_body(mac, body) -> bool        arbitrary body (framed with learned HDR/MAC)
 Session (one per live purifier connection)
@@ -37,11 +41,12 @@ from pathlib import Path
 
 from . import codec
 from .config import MAC_RE
-from .registers import CODE_CHANNEL
+from .registers import CODE_CHANNEL, CONTROL_KNOWN
 
 log = logging.getLogger(__name__)
 LIVE_WINDOW = 90.0  # a session with a frame this recent is live (reports come every ~60 s)
 ACKED = ("A1000", "A1010", "A1020")  # purifier pushes (QM/RM) the cloud acks with SG
+KNOWN = {"A1000QM", "A1010RM", "A1011SM", "A1012SM", "A1020RM"}  # others are logged once
 
 
 CERT_SUBJECT = "/C=KR/ST=Seoul/L=Seoul/O=COWAY/OU=SW Dev Unit/CN=Coway_iTrust"
@@ -130,8 +135,30 @@ class Session:
         self.peer = writer.get_extra_info("peername")
         self.online = True
         self.relayed = False  # upstream cloud is up and acks the purifier itself
-        self.last_frame = time.time()
+        self.last_frame = self.connected = time.time()
         self._lock = asyncio.Lock()
+        # an SM answers something we sent: the only proof the purifier still takes commands
+        self.last_reply: float | None = None
+        self.replied = asyncio.Event()
+        self.snapshots = 0
+        self.snapshot_regs: dict[int, int] = {}
+        self.wanted: dict[int, int] = {}  # written, not yet confirmed
+        self.written = 0.0  # when `wanted` last changed
+        self.writes = 0
+        self.unacked = 0
+        self.carried = False  # `wanted` was already resent after a reconnect
+        self.check: asyncio.Task | None = None
+        self.unknown: set[str] = set()
+        self.drop_blocked = False
+        self.dropped = False
+
+    async def wait_reply(self, done: Callable[[], bool], timeout: float) -> bool:
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(timeout):
+                while not done():
+                    self.replied.clear()
+                    await self.replied.wait()
+        return done()
 
     @property
     def serial(self) -> str:
@@ -182,6 +209,10 @@ class DeviceHub:
         allowed_macs=(),
         silence_timeout: float = 150.0,
         snapshot_grace: float = 2.0,
+        reply_timeout: float = 3.0,  # an ack normally takes ~0.15 s
+        idle_check: float = 900.0,
+        drop_interval: float = 600.0,  # per MAC, so a forced reconnect can never loop
+        resend_ttl: float = 120.0,
     ):
         self.allowed = {m.upper() for m in allowed_macs}
         for m in allowed_macs:
@@ -190,6 +221,12 @@ class DeviceHub:
         # the purifier pushes a sensor report every ~60 s on its own: 150 s of silence is offline
         self.silence_timeout = silence_timeout
         self.snapshot_grace = snapshot_grace  # relay mode: wait this long for upstream first
+        self.reply_timeout, self.idle_check = reply_timeout, idle_check
+        self.drop_interval, self.resend_ttl = drop_interval, resend_ttl
+        self._pending: dict[str, tuple[dict[int, int], float]] = {}  # mac -> (write, expiry)
+        self._dropped: dict[str, float] = {}
+        self._reported: dict[str, float] = {}  # last settings report
+        self._stuck_cbs: list[Callable] = []
         self.relay_mode = False  # set by Relay
         self._sessions: dict[str, Session] = {}
         self._devices: dict[str, dict] = {}
@@ -207,6 +244,9 @@ class DeviceHub:
 
     def add_online_callback(self, cb: Callable) -> None:
         self._online_cbs.append(cb)
+
+    def add_stuck_callback(self, cb: Callable) -> None:
+        self._stuck_cbs.append(cb)
 
     def add_frame_observer(self, cb: Callable) -> None:
         self._frame_cbs.append(cb)
@@ -253,7 +293,134 @@ class DeviceHub:
         return await s.send_body(body)
 
     async def write(self, mac: str, pairs: dict[int, int]) -> bool:
-        return await self.send_body(mac, codec.write_body(pairs))
+        self._pending.pop(mac, None)  # a newer command replaces it
+        s = self._sessions.get(mac)
+        if not s or not s.online:
+            return await self.send_body(mac, codec.write_body(pairs))  # logs the drop
+        return await self._write(s, pairs)
+
+    async def _write(self, s: Session, pairs: dict[int, int], carried: bool = False) -> bool:
+        if s.carried:
+            s.wanted.clear()
+        s.carried = carried
+        s.wanted.update(pairs)
+        s.written = time.time()
+        s.writes += 1
+        s.unacked += 1
+        if not await s.send_body(codec.write_body(pairs)):
+            s.wanted.clear()  # reported as not sent: never resend it
+            return False
+        if s.check is None or s.check.done():
+            s.check = asyncio.create_task(self._check(s))
+        return True
+
+    # --- is the purifier still answering? ----------------------------------------
+    async def _probe(self, s: Session) -> bool:
+        """Ask for every register; True if a new A1012SM arrives in time."""
+        seen = s.snapshots
+        await s.send_body("A1012QG")
+        return await s.wait_reply(lambda: s.snapshots > seen, self.reply_timeout)
+
+    async def _check(self, s: Session) -> None:
+        """Make sure `s.wanted` took effect: ack, else read back, else resend once, else drop.
+
+        A write that changes nothing is never acked, so a missing ack alone proves nothing.
+        """
+        resent = None  # value of s.writes when we resent
+        while s.online and s.wanted:
+            writes = s.writes
+            if await s.wait_reply(lambda: s.unacked == 0, self.reply_timeout):
+                break
+            if s.writes != writes:
+                continue  # newer write: give it its own time
+            if resent == writes:
+                await self._drop(s, "no ack for a resent command")
+                break
+            answered = await self._probe(s)
+            if not s.online:
+                return  # keep `wanted` for _park
+            if not answered:
+                await self._drop(s, "no ack and no answer to read all")
+                break
+            if s.writes != writes:
+                continue
+            if all(s.snapshot_regs.get(r, v) == v for r, v in s.wanted.items()):
+                break
+            resent, s.unacked = writes, 1
+            await s.send_body(codec.write_body(s.wanted))
+        if s.online:  # confirmed, or a drop was not allowed yet
+            s.wanted.clear()
+            s.unacked = 0
+
+    async def _idle(self, s: Session) -> None:
+        """Read all after `idle_check` without a reply; two misses in a row drop."""
+        checked, misses = s.connected, 0
+        while s.online:
+            wait = max(checked, s.last_reply or 0) + self.idle_check - time.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+                continue
+            if (s.last_reply or 0) > checked or s.relayed:  # relayed: the cloud owns it
+                misses = 0
+            checked = time.time()
+            if s.relayed:
+                continue
+            if await self._probe(s):
+                misses = 0
+            elif (misses := misses + 1) >= 2:
+                await self._drop(s, "no answer to two idle checks")
+
+    def _park(self, s: Session) -> bool:
+        """Keep an unconfirmed write for the next connection (only once)."""
+        kept = bool(s.wanted) and not s.carried
+        if kept:
+            self._pending[s.mac] = (dict(s.wanted), s.written + self.resend_ttl)
+        s.wanted.clear()
+        return kept
+
+    async def _resend(self, s: Session, regs: dict[int, int]) -> None:
+        """First report on a new connection: send the parked write if it still differs."""
+        pairs, expiry = self._pending.pop(s.mac)
+        if time.time() < expiry and any(regs.get(r) != v for r, v in pairs.items()):
+            log.info("resending the unconfirmed command to %s", s.mac)
+            await self._write(s, pairs, carried=True)
+
+    async def _drop(self, s: Session, why: str) -> None:
+        """Close an unanswering connection so the purifier reconnects (what a restart did)."""
+        if not s.online:
+            return
+        now = time.monotonic()
+        if now - self._dropped.get(s.mac, float("-inf")) < self.drop_interval:
+            if not s.drop_blocked:
+                s.drop_blocked = True
+                log.warning(
+                    "purifier %s stopped answering (%s): not dropping it again within %gs",
+                    s.mac,
+                    why,
+                    self.drop_interval,
+                )
+            return
+        self._dropped[s.mac] = now
+
+        def ago(t: float | None) -> str:
+            return f"{time.time() - t:.0f}s ago" if t else "never"
+
+        log.warning(
+            "purifier %s stopped answering (%s): reconnecting; last reply %s, "
+            "last settings report %s",
+            s.mac,
+            why,
+            ago(s.last_reply),
+            ago(self._reported.get(s.mac)),
+        )
+        kept = self._park(s)
+        s.online, s.dropped = False, True
+        for cb in self._stuck_cbs:
+            await _call(cb, s.mac, kept)
+        try:
+            await s.close()
+        finally:
+            s.writer.transport.abort()  # a stuck peer may never answer close_notify
 
     async def request_snapshot(self, mac: str) -> bool:
         return await self.send_body(mac, "A1012QG")
@@ -304,6 +471,7 @@ class DeviceHub:
         self._tasks.add(task)
         session: Session | None = None
         snap: asyncio.Task | None = None
+        idle: asyncio.Task | None = None
         buf = b""
         replaced = False
         pn = writer.get_extra_info("peername")
@@ -392,6 +560,7 @@ class DeviceHub:
                             self._dev(mac)["firmware"] or "unknown",
                         )
                         if old:
+                            self._park(old)
                             log.info(
                                 "replacing session for %s (old peer %s, new peer %s)",
                                 mac,
@@ -401,6 +570,7 @@ class DeviceHub:
                             await old.close()
                             replaced = True
                         snap = asyncio.create_task(self._initial_snapshot(session))
+                        idle = asyncio.create_task(self._idle(session))
                     await self._on_frame(session, raw, frame, replaced)
                     replaced = False
                 await asyncio.sleep(0)  # a buffered burst must not starve the event loop
@@ -408,10 +578,14 @@ class DeviceHub:
             reason = f"connection error: {e}"
             log.warning("connection error with %s: %s", peer_ip, e)
         finally:
-            if snap:
-                snap.cancel()
+            for t in (snap, idle, session and session.check):
+                if t:
+                    t.cancel()
             writer.close()
             if session:
+                self._park(session)
+                if session.dropped:
+                    reason = "stopped answering"
                 log.info(
                     "purifier disconnected: ip=%s mac=%s serial=%s reason=%s",
                     peer_ip,
@@ -431,6 +605,14 @@ class DeviceHub:
         d = self._dev(s.mac)
         d["last_seen"] = s.last_frame = time.time()
         hello = frame.code == "A1000" and frame.verb == "QM"
+        if frame.verb == "SM":
+            s.last_reply = time.time()
+            if frame.code == "A1011":
+                s.unacked = max(0, s.unacked - 1)
+            s.replied.set()
+        if (kind := frame.code + frame.verb) not in KNOWN and kind not in s.unknown:
+            s.unknown.add(kind)
+            log.info("unknown message from %s: %s %r", s.mac, kind, frame.data)
         new_fw = hello and frame.data.lstrip("V") != d["firmware"]
         if new_fw:
             d["firmware"] = frame.data.lstrip("V")
@@ -450,13 +632,26 @@ class DeviceHub:
                 log.warning("bad reg data in %s: %s", frame.code, e)
                 return
             d[channel].update(regs)
+            report = frame.code == "A1010" and frame.verb == "RM"
+            snapshot = frame.code == "A1012" and frame.verb == "SM"
+            if report:
+                self._reported[s.mac] = time.time()
+            if snapshot:  # HA reads `control`: keep it true to what the purifier says now
+                d["control"].update({r: v for r, v in regs.items() if r in CONTROL_KNOWN})
+                s.snapshot_regs = regs
+                s.snapshots += 1
+                s.replied.set()
             for cb in self._state_cbs:
                 await _call(cb, s.mac, self.device_state(s.mac))
+            # relayed: the cloud may never ask for a snapshot, so take the first report
+            if s.mac in self._pending and (snapshot or (report and s.relayed)):
+                await self._resend(s, regs)
         await self._ack(s, frame)
 
     async def _ack(self, s: Session, frame: codec.Frame) -> None:
         """Local mode: ack purifier pushes like the cloud does (never while upstream is up)."""
-        if frame.code in ACKED and frame.verb in ("QM", "RM") and not s.relayed:
+        # every report, known or not: an unacked one may leave the purifier waiting
+        if (frame.verb == "RM" or (frame.verb == "QM" and frame.code in ACKED)) and not s.relayed:
             await s.send_body(codec.ack_body(frame.code))
 
     async def _initial_snapshot(self, s: Session) -> None:

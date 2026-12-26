@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import logging
 import os
 import re
 import time
+import zipfile
 from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,6 +33,8 @@ RING = 2000
 HEX4 = re.compile(r"^[0-9A-Fa-f]{4}$")
 SUPERVISOR_IP = "172.30.32.2"  # HA ingress proxy
 DIRS = ("P>A", "A>P", "C>P", "P>C")
+STUCK_KEEP = 3
+STOPPED = "Purifier stopped responding. Reconnecting"
 
 CONTROL_NAMES = {
     R.R_POWER: "power",
@@ -212,6 +216,26 @@ def describe(frame: codec.Frame) -> tuple[str, str]:
     return f"Message {code}", verb
 
 
+def _write_stuck(data_dir: Path, name: str, text: str) -> None:
+    try:
+        (data_dir / name).write_text(text)
+        for old in sorted(data_dir.glob("stuck-*.log"))[:-STUCK_KEEP]:
+            old.unlink()
+    except OSError as e:
+        log.warning("could not write %s: %s", data_dir / name, e)
+
+
+def _diagnostics_zip(data_dir: Path | None) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for pattern in ("stuck-*.log", "frames.log*") if data_dir else ():
+            for p in sorted(data_dir.glob(pattern)):
+                with contextlib.suppress(OSError):  # frames.log may rotate under us
+                    if p.is_file():
+                        z.writestr(p.name, p.read_bytes())
+    return buf.getvalue()
+
+
 def summarize(frame: codec.Frame | None) -> tuple[str, str, dict, str, str]:
     """-> (cmd, summary, fields, title, code). `fields` maps register hex -> value hex."""
     if frame is None:
@@ -257,6 +281,7 @@ class WebApp:
         hub.add_frame_observer(self._on_frame)
         hub.add_state_callback(self._on_state)
         hub.add_online_callback(self._on_online)
+        hub.add_stuck_callback(self._on_stuck)
         if relay:
             relay.add_status_callback(self._on_upstream)
             relay.add_ack_callback(self._on_local_ack)
@@ -402,6 +427,23 @@ class WebApp:
                 fut.set_result(True)
                 break
 
+    @property
+    def _data_dir(self) -> Path | None:
+        return Path(self.cfg.data_dir) if self.cfg else None
+
+    async def _on_stuck(self, mac: str, kept: bool) -> None:
+        """The hub is dropping the connection: answer waiting commands, record the frames."""
+        for code, fut in self._waiters.get(mac, []):
+            if not fut.done():
+                retry = "; the command will be retried" if kept and code == "A1011" else ""
+                fut.set_result(f"{STOPPED}{retry}.")
+        if self._data_dir:
+            text = "".join(
+                f"{f['ts']} {f['dir']} {f['mac']} {self._raw[f['id']].hex()}\n" for f in self.frames
+            )
+            name = f"stuck-{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}.log"
+            await asyncio.to_thread(_write_stuck, self._data_dir, name, text)
+
     def _on_state(self, mac: str, state: dict) -> None:
         now = iso()
         regs = self._regs.setdefault(mac, {})
@@ -464,6 +506,7 @@ class WebApp:
                 web.get("/api/state", self.h_state),
                 web.get("/api/frames", self.h_frames),
                 web.get("/api/capture", self.h_capture),
+                web.get("/api/diagnostics", self.h_diagnostics),
                 web.get("/api/ws", self.h_ws),
                 web.post("/api/devices/{mac}/command", self.h_command),
             ]
@@ -513,6 +556,15 @@ class WebApp:
         return web.Response(
             text=text,
             content_type="text/plain",
+            headers={"Content-Disposition": f'attachment; filename="{name}"'},
+        )
+
+    async def h_diagnostics(self, request: web.Request) -> web.Response:
+        """Stuck-connection records and frame logs (they hold the MAC and serial)."""
+        name = f"coway-diagnostics-{datetime.now(UTC):%Y%m%dT%H%M%S}.zip"
+        return web.Response(
+            body=await asyncio.to_thread(_diagnostics_zip, self._data_dir),
+            content_type="application/zip",
             headers={"Content-Disposition": f'attachment; filename="{name}"'},
         )
 
@@ -620,11 +672,13 @@ class WebApp:
             if not sent:
                 return web.json_response({"ok": False, "error": "Purifier offline"}, status=409)
             try:
-                await asyncio.wait_for(fut, self.ack_timeout)
+                acked = await asyncio.wait_for(fut, self.ack_timeout)
             except TimeoutError:
                 return web.json_response(
                     {"ok": False, "error": f"No ack within {self.ack_timeout:g}s"}, status=504
                 )
+            if acked is not True:  # why the hub gave up
+                return web.json_response({"ok": False, "error": acked}, status=504)
             return web.json_response({"ok": True, "acked": True, "at": iso()})
         finally:
             with contextlib.suppress(ValueError):
