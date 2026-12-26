@@ -651,6 +651,18 @@ async def test_never_resent_across_a_second_reconnect(start_hub):
     assert b.writes() == [body({1: 0})] and not c.writes()
 
 
+async def test_resend_uses_settings_report_when_read_all_is_ignored(start_hub):
+    """Seen live: right after connecting the purifier reports settings, but no A1012SM."""
+    h = await start_hub()
+    a = await fake(h)
+    await h.write(MAC, {1: 0})
+    await gone(h, a)
+    b = await fake(h, on_write="A1011SM0000")
+    b.p.send(CTL)
+    await wait_for(lambda: b.writes() == [body({1: 0})])
+    assert b.got.index("A1010SG") < b.got.index(body({1: 0}))  # the report is acked first
+
+
 async def test_relayed_resend_uses_first_settings_report(start_hub):
     h = await start_hub()
     a = await fake(h)

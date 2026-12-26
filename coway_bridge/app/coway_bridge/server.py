@@ -643,9 +643,11 @@ class DeviceHub:
                 s.replied.set()
             for cb in self._state_cbs:
                 await _call(cb, s.mac, self.device_state(s.mac))
-            # relayed: the cloud may never ask for a snapshot, so take the first report
-            if s.mac in self._pending and (snapshot or (report and s.relayed)):
+            await self._ack(s, frame)
+            # either: a purifier that just connected may report its settings but skip the snapshot
+            if s.mac in self._pending and (snapshot or report):
                 await self._resend(s, regs)
+            return
         await self._ack(s, frame)
 
     async def _ack(self, s: Session, frame: codec.Frame) -> None:

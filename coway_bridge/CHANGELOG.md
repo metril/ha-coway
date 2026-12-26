@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.2
+- Fix: after the app reconnects a purifier that stopped answering, the unconfirmed command is now really sent again. In 0.3.1 the app waited for a full register read, which a purifier that has just connected may not answer; it now also accepts the settings report.
+
 ## 0.3.1
 - Fix: the app now notices when the purifier stops answering commands although it keeps sending reports, and reconnects it by itself (at most once every 10 minutes). Before, control from Home Assistant failed silently until the app was restarted. A command that was not confirmed is sent once more after the reconnect, if it is less than 2 minutes old.
 - Why the purifier stops answering is not known yet: this release recovers from it and records what happened. It does not prevent it. See "Troubleshooting" in the docs.
